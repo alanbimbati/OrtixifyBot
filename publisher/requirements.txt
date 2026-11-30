@@ -3,6 +3,7 @@ faster-whisper
 requests
 PyYAML
 coincurve
+cryptography
 websockets
 tzdata
 telethon

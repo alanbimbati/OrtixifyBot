@@ -16,7 +16,6 @@ SCHEMA = _obj(
     youtube=_obj(title=_STR, description=_STR, tags={"type": "array", "items": _STR},
                  category={"type": "string", "enum": list(CATEGORIES)}),
     shorts=_obj(title=_STR, description=_STR),
-    linkedin=_obj(text=_STR),
     nostr=_obj(title=_STR, text=_STR, hashtags={"type": "array", "items": _STR}),
 )
 
@@ -40,8 +39,6 @@ and turning viewers into subscribers/followers.
 - shorts (the vertical video): title at most 70 characters with the main keyword and #Shorts at the
   end; description 1-2 lines, then exactly the line "▶️ Video completo: {{video_lungo}}" (the
   placeholder is replaced with the link of the horizontal video), then the credits if the notes ask for them.
-- linkedin: a professional post, at most 1500 characters, a strong first line, short paragraphs,
-  3-5 hashtags at the end.
 - nostr: title at most 70 characters; text a short note (at most 600 characters) for a Bitcoin/free-tech
   minded audience; hashtags without the # sign, 2-5 of them, lowercase."""
 

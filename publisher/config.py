@@ -27,12 +27,10 @@ YOUTUBE_REFRESH_TOKEN = _env("YOUTUBE_REFRESH_TOKEN")
 YOUTUBE_PRIVACY = _env("YOUTUBE_PRIVACY", "public")
 TIMEZONE = _env("PUBLISH_TIMEZONE", "Europe/Rome")
 
-LINKEDIN_ACCESS_TOKEN = _env("LINKEDIN_ACCESS_TOKEN")
-LINKEDIN_TOKEN_EXPIRES_AT = int(_env("LINKEDIN_TOKEN_EXPIRES_AT", "0") or 0)
-LINKEDIN_PERSON_URN = _env("LINKEDIN_PERSON_URN")
-LINKEDIN_VERSION = _env("LINKEDIN_VERSION", "202610")
-
 NOSTR_NSEC = _env("NOSTR_NSEC")
+# NIP-46: the key stays in a signer app; the Pi keeps only a throwaway client key (python -m publisher.auth nostr).
+NOSTR_BUNKER = _env("NOSTR_BUNKER")
+NOSTR_CLIENT_KEY = _env("NOSTR_CLIENT_KEY")
 NOSTR_RELAYS = [r.strip() for r in _env("NOSTR_RELAYS", "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net").split(",") if r.strip()]
 BLOSSOM_SERVER = _env("BLOSSOM_SERVER", "https://blossom.primal.net").rstrip("/")
 BLOSSOM_MAX_BYTES = int(_env("BLOSSOM_MAX_MB", "500")) * 1024 * 1024
@@ -42,5 +40,4 @@ TELEGRAM_API_ID = _env("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = _env("TELEGRAM_API_HASH")
 TELEGRAM_USER_SESSION = _env("TELEGRAM_USER_SESSION")
 
-LINKEDIN_MAX_BYTES = 500 * 1024 * 1024
 SHORTS_MAX_SECONDS = 180

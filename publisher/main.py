@@ -10,12 +10,11 @@ from zoneinfo import ZoneInfo
 from . import config, media, post_file, recap, texts
 from .media import Video
 from .notify import notify
-from .platforms import linkedin, nostr, telegram, telegram_story, youtube
+from .platforms import nostr, telegram, telegram_story, youtube
 
-ORDER = ["youtube", "shorts", "linkedin", "nostr", "telegram", "storia"]
+ORDER = ["youtube", "shorts", "nostr", "telegram", "storia"]
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _sizes: dict[str, tuple[int, float]] = {}
-_linkedin_warned_day = ""
 
 
 def _videos(folder: str) -> list[str] | None:
@@ -52,7 +51,7 @@ def _workdir(folder: str) -> str:
 
 
 AVAILABLE = {"youtube": lambda: youtube.available(), "shorts": lambda: youtube.available(),
-             "linkedin": lambda: linkedin.available(), "nostr": lambda: nostr.available(),
+             "nostr": lambda: nostr.available(),
              "telegram": lambda: telegram.available(), "storia": lambda: telegram_story.available()}
 
 
@@ -142,9 +141,6 @@ def _publish_one(platform: str, folder: str, post: dict, language: str, done: di
             category=str(post["youtube"].get("category") or "22"), language=language,
             publish_at=_publish_at(post), srt=post_file.srt_for(folder, vertical.duration),
         )
-    if platform == "linkedin":
-        path = media.shrink(main, os.path.join(work, "linkedin.mp4"), config.LINKEDIN_MAX_BYTES)
-        return linkedin.upload(path, post["linkedin"]["text"], post["youtube"]["title"]), []
     if platform == "nostr":
         thumb = media.thumbnail(main, os.path.join(work, "thumb.jpg"))
         upload_path = lambda v: media.shrink(v, os.path.join(work, f"nostr-{'v' if v.vertical else 'h'}.mp4"), config.BLOSSOM_MAX_BYTES)
@@ -229,21 +225,11 @@ def handle(folder: str) -> None:
     publish(folder, post, state, paths)
 
 
-def _check_linkedin_token() -> None:
-    global _linkedin_warned_day
-    today = time.strftime("%Y-%m-%d")
-    if linkedin.available() and linkedin.days_left() < 7 and _linkedin_warned_day != today:
-        _linkedin_warned_day = today
-        notify(f"🔑 Il token LinkedIn scade tra {max(linkedin.days_left(), 0):.0f} giorni: "
-                        "rifallo con `python -m publisher.auth linkedin` e aggiorna il .env sul Pi.")
-
-
 def main() -> None:
     os.makedirs(config.WORK_DIR, exist_ok=True)
-    print(f"Watching {config.WATCH_DIR}; platforms: youtube={youtube.available()} linkedin={linkedin.available()} "
+    print(f"Watching {config.WATCH_DIR}; platforms: youtube={youtube.available()} "
           f"nostr={nostr.available()} telegram={telegram.available()}")
     while True:
-        _check_linkedin_token()
         try:
             link = recap.maybe_post()
             if link:

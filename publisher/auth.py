@@ -1,4 +1,4 @@
-"""One-off OAuth logins, run on the laptop: python -m publisher.auth youtube|linkedin. Prints the .env lines."""
+"""One-off OAuth logins, run on the laptop: python -m publisher.auth youtube|nostr [bunker://...]. Prints the .env lines."""
 import http.server
 import os
 import secrets
@@ -61,27 +61,81 @@ def youtube() -> None:
     print(f"\nYOUTUBE_CLIENT_ID={client_id}\nYOUTUBE_CLIENT_SECRET={secret}\nYOUTUBE_REFRESH_TOKEN={r.json()['refresh_token']}")
 
 
-def linkedin() -> None:
-    client_id, secret = _need("LINKEDIN_CLIENT_ID"), _need("LINKEDIN_CLIENT_SECRET")
-    state = secrets.token_urlsafe(16)
-    url = "https://www.linkedin.com/oauth/v2/authorization?" + urllib.parse.urlencode({
-        "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT, "state": state,
-        "scope": "openid profile w_member_social",
-    })
-    code = _wait_for_code(url, state)
-    r = requests.post("https://www.linkedin.com/oauth/v2/accessToken", timeout=30, data={
-        "grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
-        "client_id": client_id, "client_secret": secret,
-    })
-    r.raise_for_status()
-    token = r.json()
-    me = requests.get("https://api.linkedin.com/v2/userinfo", timeout=30,
-                      headers={"Authorization": f"Bearer {token['access_token']}"})
-    me.raise_for_status()
-    print(f"\nLINKEDIN_ACCESS_TOKEN={token['access_token']}\n"
-          f"LINKEDIN_TOKEN_EXPIRES_AT={int(time.time()) + int(token['expires_in'])}\n"
-          f"LINKEDIN_PERSON_URN=urn:li:person:{me.json()['sub']}")
+def nostr() -> None:
+    """Pairs a NIP-46 signer (Amber, nsec.app...): with a bunker:// URI as argument it connects to it, otherwise it
+    prints a nostrconnect:// URI to paste or scan in the signer app. The nsec never leaves the app."""
+    import subprocess
+
+    from coincurve import PrivateKey
+
+    from .platforms import nostr as n
+
+    client = PrivateKey()
+    client_pubkey = client.public_key_xonly.format().hex()
+    secret = secrets.token_hex(16)
+    if len(sys.argv) > 2 and sys.argv[2].startswith("bunker://"):
+        signer_pubkey, relays, bunker_secret = n.parse_bunker(sys.argv[2])
+        uri = n.urllib.parse.urlunparse(("bunker", signer_pubkey, "", "", n.urllib.parse.urlencode({"relay": relays}, doseq=True), ""))
+        with n.RemoteSigner(uri, client, timeout=300) as s:
+            s.request("connect", [signer_pubkey, bunker_secret, PERMS])
+            user = s.request("get_public_key", [])
+    else:
+        relays = (os.environ.get("NOSTR_CONNECT_RELAYS") or "wss://relay.nsec.app,wss://nos.lol").split(",")
+        link = f"nostrconnect://{client_pubkey}?" + urllib.parse.urlencode(
+            {"relay": relays, "secret": secret, "perms": PERMS, "name": "Ortixify publisher"}, doseq=True)
+        print(f"Incolla (o scansiona) questo link nell'app che custodisce la chiave (Amber, nsec.app...):\n\n{link}\n")
+        try:
+            subprocess.run(["qrencode", "-t", "ansiutf8", link], check=True)
+        except Exception:
+            pass
+        signer_pubkey = _wait_nostrconnect(n, client, relays, secret)
+        uri = n.urllib.parse.urlunparse(("bunker", signer_pubkey, "", "", n.urllib.parse.urlencode({"relay": relays}, doseq=True), ""))
+        with n.RemoteSigner(uri, client, timeout=300) as s:
+            user = s.request("get_public_key", [])
+    print(f"\nCollegato: {n.bech32_encode('npub', bytes.fromhex(user))}\n\n"
+          f"NOSTR_BUNKER={uri}\nNOSTR_CLIENT_KEY={client.secret.hex()}\nNOSTR_NSEC=")
+
+
+PERMS = "sign_event:1,sign_event:21,sign_event:22,sign_event:24242,get_public_key"
+
+
+def _wait_nostrconnect(n, client, relays: list[str], secret: str, timeout: float = 600) -> str:
+    """Waits for the signer's connect reply on any of the relays; returns the remote signer's pubkey."""
+    import json
+    import threading
+
+    client_pubkey = client.public_key_xonly.format().hex()
+    found: dict = {}
+
+    def listen(relay: str) -> None:
+        try:
+            with n.connect(relay, open_timeout=15, close_timeout=5) as ws:
+                ws.send(json.dumps(["REQ", "pair", {"kinds": [24133], "#p": [client_pubkey], "since": int(time.time()) - 10}]))
+                while not found:
+                    try:
+                        msg = json.loads(ws.recv(timeout=2))
+                    except TimeoutError:
+                        continue
+                    if msg[0] != "EVENT":
+                        continue
+                    try:
+                        reply = json.loads(n.nip44_decrypt(msg[2]["content"], n.conversation_key(client, msg[2]["pubkey"])))
+                    except Exception:
+                        continue
+                    if reply.get("result") == secret:
+                        found["pubkey"] = msg[2]["pubkey"]
+        except Exception as e:
+            print(f"Relay {relay}: {e}")
+
+    for relay in relays:
+        threading.Thread(target=listen, args=(relay,), daemon=True).start()
+    deadline = time.time() + timeout
+    while not found and time.time() < deadline:
+        time.sleep(0.5)
+    if not found:
+        sys.exit("Nessuna risposta dal firmatario entro 10 minuti.")
+    return found["pubkey"]
 
 
 if __name__ == "__main__":
-    {"youtube": youtube, "linkedin": linkedin}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+    {"youtube": youtube, "nostr": nostr}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

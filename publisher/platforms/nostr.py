@@ -1,21 +1,26 @@
 import base64
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import time
+import urllib.parse
 
 import requests
-from coincurve import PrivateKey
+from coincurve import PrivateKey, PublicKey, PublicKeyXOnly
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 from websockets.sync.client import connect
 
 from .. import config
 from ..media import Video
+from ..notify import notify
 
 _CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def available() -> bool:
-    return bool(config.NOSTR_NSEC)
+    return bool(config.NOSTR_NSEC or (config.NOSTR_BUNKER and config.NOSTR_CLIENT_KEY))
 
 
 def _bech32_decode(value: str) -> bytes:
@@ -57,20 +62,170 @@ def bech32_encode(hrp: str, data: bytes) -> str:
     return hrp + "1" + "".join(_CHARSET[w] for w in words + checksum)
 
 
-def _key() -> PrivateKey:
-    nsec = config.NOSTR_NSEC
-    return PrivateKey(_bech32_decode(nsec) if nsec.startswith("nsec1") else bytes.fromhex(nsec))
+def parse_key(value: str) -> PrivateKey:
+    return PrivateKey(_bech32_decode(value) if value.startswith("nsec1") else bytes.fromhex(value))
 
 
-def sign(kind: int, content: str, tags: list[list[str]], key: PrivateKey) -> dict:
-    pubkey = key.public_key_xonly.format().hex()
-    created_at = int(time.time())
+def _event(kind: int, content: str, tags: list[list[str]], pubkey: str, created_at: int | None = None) -> dict:
+    created_at = created_at or int(time.time())
     payload = json.dumps([0, pubkey, created_at, kind, tags, content], separators=(",", ":"), ensure_ascii=False)
-    event_id = hashlib.sha256(payload.encode()).digest()
-    return {
-        "id": event_id.hex(), "pubkey": pubkey, "created_at": created_at, "kind": kind,
-        "tags": tags, "content": content, "sig": key.sign_schnorr(event_id, os.urandom(32)).hex(),
-    }
+    return {"id": hashlib.sha256(payload.encode()).hexdigest(), "pubkey": pubkey, "created_at": created_at,
+            "kind": kind, "tags": tags, "content": content}
+
+
+def sign_local(kind: int, content: str, tags: list[list[str]], key: PrivateKey) -> dict:
+    event = _event(kind, content, tags, key.public_key_xonly.format().hex())
+    event["sig"] = key.sign_schnorr(bytes.fromhex(event["id"]), os.urandom(32)).hex()
+    return event
+
+
+def verify(event: dict) -> bool:
+    expected = _event(event["kind"], event["content"], event["tags"], event["pubkey"], event["created_at"])["id"]
+    return expected == event["id"] and PublicKeyXOnly(bytes.fromhex(event["pubkey"])).verify(
+        bytes.fromhex(event["sig"]), bytes.fromhex(event["id"]))
+
+
+# NIP-44 v2: the encryption NIP-46 uses between the publisher and the remote signer.
+def _hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
+    out, block, i = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([i]), hashlib.sha256).digest()
+        out, i = out + block, i + 1
+    return out[:length]
+
+
+def conversation_key(key: PrivateKey, pubkey_hex: str) -> bytes:
+    shared_x = PublicKey(b"\x02" + bytes.fromhex(pubkey_hex)).multiply(key.secret).format()[1:]
+    return hmac.new(b"nip44-v2", shared_x, hashlib.sha256).digest()
+
+
+def _padded_len(n: int) -> int:
+    if n <= 32:
+        return 32
+    next_power = 1 << (n - 1).bit_length()
+    chunk = 32 if next_power <= 256 else next_power // 8
+    return chunk * ((n - 1) // chunk + 1)
+
+
+def _chacha(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    return Cipher(algorithms.ChaCha20(key, b"\0\0\0\0" + nonce), mode=None).encryptor().update(data)
+
+
+def nip44_encrypt(plaintext: str, conv_key: bytes, nonce: bytes | None = None) -> str:
+    nonce = nonce or os.urandom(32)
+    keys = _hkdf_expand(conv_key, nonce, 76)
+    raw = plaintext.encode()
+    padded = len(raw).to_bytes(2, "big") + raw + b"\0" * (_padded_len(len(raw)) - len(raw))
+    ciphertext = _chacha(keys[:32], keys[32:44], padded)
+    mac = hmac.new(keys[44:], nonce + ciphertext, hashlib.sha256).digest()
+    return base64.b64encode(b"\x02" + nonce + ciphertext + mac).decode()
+
+
+def nip44_decrypt(payload: str, conv_key: bytes) -> str:
+    data = base64.b64decode(payload)
+    if data[0] != 2:
+        raise ValueError(f"NIP-44 version {data[0]} not supported")
+    nonce, ciphertext, mac = data[1:33], data[33:-32], data[-32:]
+    keys = _hkdf_expand(conv_key, nonce, 76)
+    if not hmac.compare_digest(mac, hmac.new(keys[44:], nonce + ciphertext, hashlib.sha256).digest()):
+        raise ValueError("NIP-44: invalid MAC")
+    padded = _chacha(keys[:32], keys[32:44], ciphertext)
+    return padded[2:2 + int.from_bytes(padded[:2], "big")].decode()
+
+
+def parse_bunker(uri: str) -> tuple[str, list[str], str]:
+    """bunker://<signer pubkey>?relay=wss://...&secret=... -> (pubkey, relays, secret)."""
+    parsed = urllib.parse.urlparse(uri)
+    query = urllib.parse.parse_qs(parsed.query)
+    return parsed.netloc, query.get("relay", []), (query.get("secret") or [""])[0]
+
+
+class RemoteSigner:
+    """NIP-46 client: the user's key stays in the signer app (Amber, nsec.app...), the publisher keeps only a client key."""
+
+    def __init__(self, uri: str, client_key: PrivateKey, timeout: float = 120):
+        self.signer, self.relays, self.secret = parse_bunker(uri)
+        self.key, self.timeout = client_key, timeout
+        self.client_pubkey = client_key.public_key_xonly.format().hex()
+        self.conv = conversation_key(client_key, self.signer)
+        self.ws = None
+
+    def __enter__(self):
+        errors = []
+        for relay in self.relays:
+            try:
+                self.ws = connect(relay, open_timeout=15, close_timeout=5, max_size=None)
+                break
+            except Exception as e:
+                errors.append(f"{relay}: {e}")
+        if not self.ws:
+            raise RuntimeError(f"nessun relay del bunker raggiungibile ({'; '.join(errors) or 'nessun relay'})")
+        self.ws.send(json.dumps(["REQ", "nip46", {"kinds": [24133], "#p": [self.client_pubkey],
+                                                   "since": int(time.time()) - 10}]))
+        return self
+
+    def __exit__(self, *exc):
+        self.ws.close()
+
+    def request(self, method: str, params: list[str]) -> str:
+        rid = secrets.token_hex(8)
+        body = json.dumps({"id": rid, "method": method, "params": params})
+        event = sign_local(24133, nip44_encrypt(body, self.conv), [["p", self.signer]], self.key)
+        self.ws.send(json.dumps(["EVENT", event]))
+        deadline, warned = time.time() + self.timeout, False
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                raise RuntimeError(f"il firmatario Nostr non ha risposto a {method} entro {self.timeout:.0f}s "
+                                   "(app aperta? permessi concessi?)")
+            try:
+                msg = json.loads(self.ws.recv(timeout=left))
+            except TimeoutError:
+                continue
+            if msg[0] != "EVENT" or msg[2].get("pubkey") != self.signer:
+                continue
+            try:
+                reply = json.loads(nip44_decrypt(msg[2]["content"], self.conv))
+            except Exception:
+                continue
+            if reply.get("id") != rid:
+                continue
+            if reply.get("result") == "auth_url":
+                if not warned:
+                    notify(f"🔑 Il firmatario Nostr chiede un'approvazione: {reply.get('error')}")
+                    deadline, warned = time.time() + 600, True
+                continue
+            if reply.get("error"):
+                raise RuntimeError(f"firmatario Nostr, {method}: {reply['error']}")
+            return reply.get("result", "")
+
+    def sign(self, kind: int, content: str, tags: list[list[str]]) -> dict:
+        template = {"kind": kind, "content": content, "tags": tags, "created_at": int(time.time())}
+        event = json.loads(self.request("sign_event", [json.dumps(template, ensure_ascii=False)]))
+        if not verify(event) or event["kind"] != kind or event["content"] != content:
+            raise RuntimeError("il firmatario Nostr ha restituito un evento non valido")
+        return event
+
+
+class LocalSigner:
+    def __init__(self, key: PrivateKey):
+        self.key = key
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def sign(self, kind: int, content: str, tags: list[list[str]]) -> dict:
+        return sign_local(kind, content, tags, self.key)
+
+
+def signer() -> LocalSigner | RemoteSigner:
+    """The bunker wins when both are configured: no reason to keep the nsec on the Pi then."""
+    if config.NOSTR_BUNKER and config.NOSTR_CLIENT_KEY:
+        return RemoteSigner(config.NOSTR_BUNKER, parse_key(config.NOSTR_CLIENT_KEY))
+    return LocalSigner(parse_key(config.NOSTR_NSEC))
 
 
 def _sha256(path: str) -> str:
@@ -81,10 +236,10 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def blossom_upload(path: str, mime: str, key: PrivateKey) -> dict:
+def blossom_upload(path: str, mime: str, signer) -> dict:
     digest = _sha256(path)
-    auth = sign(24242, f"Upload {os.path.basename(path)}",
-                [["t", "upload"], ["x", digest], ["expiration", str(int(time.time()) + 3600)]], key)
+    auth = signer.sign(24242, f"Upload {os.path.basename(path)}",
+                       [["t", "upload"], ["x", digest], ["expiration", str(int(time.time()) + 3600)]])
     with open(path, "rb") as f:
         r = requests.put(f"{config.BLOSSOM_SERVER}/upload", data=f, timeout=3600, headers={
             "Authorization": "Nostr " + base64.b64encode(json.dumps(auth).encode()).decode(),
@@ -132,22 +287,22 @@ def publish(events: list[dict]) -> list[str]:
 
 def post(horizontal: Video | None, vertical: Video | None, texts: dict, thumb: str | None, upload_path) -> str:
     """upload_path(video) gives the file to upload (a smaller copy when the original exceeds the server's limit)."""
-    key = _key()
     hashtags = [h.lstrip("#").lower() for h in texts.get("hashtags", [])]
     title, text = texts["title"], texts["text"]
-    image = blossom_upload(thumb, "image/jpeg", key)["url"] if thumb else ""
-    published_at = str(int(time.time()))
-    events = []
-    main = None
-    for video, kind in ((horizontal, 21), (vertical, 22)):
-        if not video:
-            continue
-        blob = blossom_upload(upload_path(video), "video/mp4", key)
-        main = main or (video, blob)
-        tags = [["title", title], ["published_at", published_at], ["alt", title], _imeta(video, blob, image)]
-        events.append(sign(kind, text, tags + [["t", h] for h in hashtags], key))
-    # Most clients only show kind 1 notes: the same video as a plain note reaches them too.
-    note = f"{text}\n\n{main[1]['url']}" + ("\n\n" + " ".join(f"#{h}" for h in hashtags) if hashtags else "")
-    events.append(sign(1, note, [_imeta(*main, image)] + [["t", h] for h in hashtags], key))
+    with signer() as s:
+        image = blossom_upload(thumb, "image/jpeg", s)["url"] if thumb else ""
+        published_at = str(int(time.time()))
+        events = []
+        main = None
+        for video, kind in ((horizontal, 21), (vertical, 22)):
+            if not video:
+                continue
+            blob = blossom_upload(upload_path(video), "video/mp4", s)
+            main = main or (video, blob)
+            tags = [["title", title], ["published_at", published_at], ["alt", title], _imeta(video, blob, image)]
+            events.append(s.sign(kind, text, tags + [["t", h] for h in hashtags]))
+        # Most clients only show kind 1 notes: the same video as a plain note reaches them too.
+        note = f"{text}\n\n{main[1]['url']}" + ("\n\n" + " ".join(f"#{h}" for h in hashtags) if hashtags else "")
+        events.append(s.sign(1, note, [_imeta(*main, image)] + [["t", h] for h in hashtags]))
     relays = publish(events)
     return f"https://njump.me/{bech32_encode('note', bytes.fromhex(events[-1]['id']))} ({len(relays)} relay)"

@@ -154,7 +154,6 @@ sincronizzata con Syncthing.
 |---|---|---|
 | youtube | orizzontale | |
 | shorts | verticale | solo se dura al massimo 3 minuti |
-| linkedin | orizzontale | sopra i 500MB ne fa una copia ricompressa a 1080p (lenta sul Pi) |
 | nostr | entrambi | kind 21 + kind 22 (NIP-71) e una nota kind 1, file su Blossom |
 
 Su YouTube, per farsi trovare e seguire: titolo con la parola chiave in testa, prime righe della
@@ -172,9 +171,13 @@ aggiunte le credenziali, salvare di nuovo `post.yaml` la ritenta. Credenziali:
   schermata di consenso **in produzione** (in "Testing" il refresh token scade dopo 7 giorni).
   Poi sul portatile: `python -m publisher.auth youtube`. Finché il progetto non passa l'audit
   di Google, i video caricati via API restano **privati**.
-- **LinkedIn**: app su developer.linkedin.com con i prodotti "Sign In with LinkedIn using OpenID
-  Connect" e "Share on LinkedIn", redirect `http://localhost:8765/callback`, poi
-  `python -m publisher.auth linkedin`. Il token dura 60 giorni: il bot avvisa una settimana prima.
-- **Nostr**: `NOSTR_NSEC` (nsec o hex), `NOSTR_RELAYS`, `BLOSSOM_SERVER`.
+- **Nostr**, senza mettere la nsec sul Pi (NIP-46): sul Pi
+  `docker exec -it ytdownloader-publisher-1 python -m publisher.auth nostr` stampa un link
+  `nostrconnect://` (e un QR se c'è `qrencode`) da incollare nell'app che custodisce la chiave
+  (Amber, nsec.app...); in alternativa gli si passa un `bunker://` copiato dall'app. Una volta
+  approvato stampa `NOSTR_BUNKER` e `NOSTR_CLIENT_KEY` per il `.env` (la client key è usa e getta:
+  revocandola nell'app il Pi non firma più). Ogni pubblicazione chiede 6 firme (3 upload Blossom,
+  kind 21/22/1): nell'app conviene concedere "sempre" a questi kind, altrimenti vanno approvate a
+  mano entro 2 minuti. In alternativa `NOSTR_NSEC` (nsec o hex). Poi `NOSTR_RELAYS`, `BLOSSOM_SERVER`.
 
 Avvio: `docker compose --profile ortixify --profile publisher up -d --build`.
