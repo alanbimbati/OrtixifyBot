@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any, Optional
+from urllib.parse import urlsplit
 import itertools
 import queue
 import threading
@@ -1512,6 +1513,21 @@ def _tag_media(path: str, *, title: str, performer: str = "", source_url: str = 
     return path
 
 
+def _reachable_thumbnail(meta: dict, yt_id: str) -> str:
+    # yt-dlp's first pick can be a localised cover (vi_lc/..._en-US.jpg) that YouTube answers with 404.
+    candidates = [meta.get("thumbnail")] + [t.get("url") for t in reversed(meta.get("thumbnails") or [])][:8]
+    candidates = list(dict.fromkeys(c for c in candidates if c))
+    candidates.sort(key=lambda u: not urlsplit(u).path.endswith(".jpg"))
+    candidates.append(f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg")
+    for url in candidates:
+        try:
+            if requests.head(url, timeout=10, allow_redirects=True).ok:
+                return url
+        except requests.RequestException:
+            pass
+    return candidates[0]
+
+
 def _prepare_thumbnail(thumb_url: str, yt_id: str) -> Optional[str]:
     """Miniatura per sendVideo/sendAudio: Telegram la vuole jpeg, max 320px e sotto i 200KB."""
     if not thumb_url:
@@ -1719,6 +1735,12 @@ def _send_rich_bundle(chat_id: int, *, title: str, source_url: str, source_name:
     def by_path(path: str, name: str) -> str:
         # The server names the file after the path: the link gives it the name the phone proposes when saving.
         linked = os.path.join(os.path.abspath(link_dir), name)
+        # When the mp3 conversion fails the audio keeps the video's extension, hence the video's name too.
+        stem, ext = os.path.splitext(linked)
+        n = 1
+        while os.path.exists(linked):
+            n += 1
+            linked = f"{stem} ({n}){ext}"
         os.link(path, linked)
         return f"file://{linked}"
 
@@ -3088,11 +3110,7 @@ def _process_download(task: DownloadTask) -> None:
                 audio_path = _download_audio(url, yt_id, info if 'info' in locals() else info_preview, dub_lang)
                 
             meta = info if 'info' in locals() else info_preview
-            thumb_url = meta.get("thumbnail")
-
-            if not thumb_url:
-                thumb_url = "https://i.ytimg.com/vi/{}/hqdefault.jpg".format(yt_id)
-
+            thumb_url = _reachable_thumbnail(meta, yt_id)
             small_thumb = _prepare_thumbnail(thumb_url, yt_id)
             duration = int(meta.get("duration") or 0) or None
             performer = meta.get("channel") or meta.get("uploader") or None
@@ -3336,30 +3354,25 @@ def _channel_page_video_ids(channel_id: str) -> tuple[list[str], Optional[str]]:
 def poll_subscriptions():
     while True:
         try:
+            # One channel is often subscribed under several links (@handle, ?si=..., one of its videos).
+            by_channel: dict[str, list[str]] = {}
             for channel_url in storage.get_distinct_subscribed_channels(DB_PATH):
                 try:
                     if storage.get_channel_id(DB_PATH, channel_url) == _FEED:
                         _poll_feed(channel_url)
                         continue
                     channel_id = _channel_id_for(channel_url)
-                    if not channel_id:
-                        continue
-                    ids, c_title = _feed_video_ids(channel_id)
-                    if not ids:
-                        continue
-                    last_saved_id = storage.get_channel_state(DB_PATH, channel_url)
-                    storage.update_channel_state(DB_PATH, channel_url, ids[0], channel_title=c_title or None)
-                    # Without a recognisable last video (first time, or old state) only the starting point is set:
-                    # downloading the whole feed would be a flood.
-                    if last_saved_id not in ids:
-                        continue
-                    new_ids = ids[:ids.index(last_saved_id)][:3]
-                    for vid in reversed(new_ids):
-                        print(f"[Polling] Nuovo video per {c_title or channel_url}: {vid}")
-                        notify_subscribers(channel_url, f"https://www.youtube.com/watch?v={vid}", c_title)
+                    if channel_id:
+                        by_channel.setdefault(channel_id, []).append(channel_url)
                 except Exception as e:
                     print(f"Errore polling canale {channel_url}: {e}")
                     _log_error("polling", channel_url, e)
+            for channel_id, channel_urls in by_channel.items():
+                try:
+                    _poll_channel(channel_id, channel_urls)
+                except Exception as e:
+                    print(f"Errore polling canale {channel_urls[0]}: {e}")
+                    _log_error("polling", channel_urls[0], e)
         except Exception as e:
             print(f"Errore generico polling thread: {e}")
 
@@ -3367,17 +3380,50 @@ def poll_subscriptions():
         time.sleep(600)  # Controlla ogni 10 minuti
 
 
-def _subscribers(channel_url: str) -> list[tuple[int, str]]:
+SEEN_VIDEOS_KEEP = 100
+
+
+def _poll_channel(channel_id: str, channel_urls: list[str]) -> None:
+    ids, c_title = _feed_video_ids(channel_id)
+    if not ids:
+        return
+    # The RSS feed and the channel page (its fallback) list different videos in a different order: a single
+    # "last video" moved back and forth between them, announcing old videos again and missing new ones.
+    seen_key = f"seen_videos:{channel_id}"
+    seen = (storage.get_kv(DB_PATH, seen_key) or "").split()
+    new_ids: list[str] = []
+    if seen:
+        known = next((k for k, i in enumerate(ids) if i in seen), None)
+        new_ids = ids[:known][:3] if known is not None else []
+    for channel_url in channel_urls:
+        last_saved_id = storage.get_channel_state(DB_PATH, channel_url)
+        storage.update_channel_state(DB_PATH, channel_url, ids[0], channel_title=c_title or None)
+        # Without a recognisable last video (first time, or old state) only the starting point is set:
+        # downloading the whole feed would be a flood.
+        if not seen and last_saved_id in ids:
+            new_ids += [i for i in ids[:ids.index(last_saved_id)][:3] if i not in new_ids]
+    storage.set_kv(DB_PATH, seen_key, " ".join(list(dict.fromkeys(ids + seen))[:SEEN_VIDEOS_KEEP]))
+    for vid in reversed([i for i in ids if i in new_ids]):
+        print(f"[Polling] Nuovo video per {c_title or channel_urls[0]}: {vid}")
+        notify_subscribers(channel_urls, f"https://www.youtube.com/watch?v={vid}", c_title)
+
+
+def _subscribers(channel_urls: list[str]) -> list[tuple[int, str]]:
     # Whoever already started the new bot gets the news from there: from both it would arrive twice.
     # Someone who never started this bot has no chat with it: the download would end in "chat not found".
-    return [(u, p) for u, p in storage.get_subscribers(DB_PATH, channel_url)
+    found: dict[int, str] = {}
+    for channel_url in channel_urls:
+        for u, p in storage.get_subscribers(DB_PATH, channel_url):
+            if not found.get(u):
+                found[u] = p
+    return [(u, p) for u, p in found.items()
             if storage.is_known_user(DB_PATH, u)
             and not (HANDOFF_DB and storage.is_known_user(HANDOFF_DB, u))]
 
 
-def notify_subscribers(channel_url: str, video_url: str, channel_title: Optional[str] = None):
+def notify_subscribers(channel_urls: list[str], video_url: str, channel_title: Optional[str] = None):
     published = set()
-    for user_id, publish_to in _subscribers(channel_url):
+    for user_id, publish_to in _subscribers(channel_urls):
         # Two subscribers publishing to the same chat would post the video there twice.
         publish_to = "" if publish_to in published else publish_to
         published.add(publish_to)
@@ -3421,7 +3467,7 @@ def _deliver_feed_entry(feed_url: str, entry: "articles.FeedEntry", site: str) -
     text = page[0] if page else (f'<a href="{html.escape(entry.link)}">{html.escape(entry.title or entry.link, quote=False)}</a>'
                                  f"\n\nvia {html.escape(site, quote=False)}")
     targets = []
-    for user_id, publish_to in _subscribers(feed_url):
+    for user_id, publish_to in _subscribers([feed_url]):
         targets.append(publish_to or user_id)
     for chat in dict.fromkeys(targets):
         try:

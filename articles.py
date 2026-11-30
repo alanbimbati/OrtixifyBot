@@ -1,4 +1,5 @@
 """Article links turned into Telegraph pages: the readable text only, without ads or trackers."""
+import codecs
 import json
 import re
 from typing import NamedTuple, Optional
@@ -274,12 +275,21 @@ def _fit(nodes: list, url: str) -> list:
     return nodes
 
 
+def _page_text(resp) -> str:
+    try:
+        encoding = codecs.lookup(resp.encoding or "utf-8").name
+    except LookupError:
+        encoding = "utf-8"
+    return resp.content.decode(encoding, errors="replace")
+
+
 def fetch_article(url: str) -> Optional[Article]:
     resp = _fetch(url)
     resp.raise_for_status()
     if "html" not in resp.headers.get("content-type", ""):
         return None
-    doc = Document(resp.content, url=url)
+    # readability sniffs the charset itself and crashes on a malformed one (CSS glued to "utf-8,"): hand it text.
+    doc = Document(_page_text(resp), url=url)
     body = lxml.html.fromstring(doc.summary(html_partial=True))
     text = body.text_content().strip()
     if len(text) < MIN_TEXT_CHARS:
