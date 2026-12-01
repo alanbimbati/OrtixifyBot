@@ -156,8 +156,10 @@ sincronizzata con Syncthing.
 | shorts | verticale | solo se dura al massimo 3 minuti |
 | nostr | orizzontale | kind 21 (NIP-71) + la stessa cosa come nota kind 1 nel feed, file su Blossom |
 | nostr_storia | verticale | storia: solo kind 22 (client di video brevi), niente nota nel feed, scade dopo `NOSTR_STORY_HOURS` (24, 0 = mai); didascalia da `nostr_storia.text` o dal titolo Shorts |
+| instagram | verticale (orizzontale se manca) | Reel anche nel feed, da 3 s a 15 min; testo da `instagram.text`/`instagram.hashtags`, altrimenti quello di `nostr` |
+| instagram_storia | verticale | storia, al massimo 60 s; l'API non accetta didascalie sulle storie |
 
-`nostr`, `nostr_storia`, `telegram` e `storia` non hanno uscite programmate: con `programma` aspettano sul Pi fino a quell'ora.
+`nostr`, `nostr_storia`, `instagram`, `instagram_storia`, `telegram` e `storia` non hanno uscite programmate: con `programma` aspettano sul Pi fino a quell'ora.
 
 Su YouTube, per farsi trovare e seguire: titolo con la parola chiave in testa, prime righe della
 descrizione pensate per la ricerca, capitoli (video di almeno 3 minuti), 3 hashtag, 10-15 tag,
@@ -182,5 +184,12 @@ aggiunte le credenziali, salvare di nuovo `post.yaml` la ritenta. Credenziali:
   revocandola nell'app il Pi non firma più). Il video orizzontale chiede 4 firme (2 upload Blossom,
   kind 21 e 1), la storia 3 (2 upload, kind 22): nell'app conviene concedere "sempre" a questi kind, altrimenti vanno approvate a
   mano entro 2 minuti. In alternativa `NOSTR_NSEC` (nsec o hex). Poi `NOSTR_RELAYS`, `BLOSSOM_SERVER`.
+- **Instagram**: account professionale (creator o business, non serve una pagina Facebook). App su
+  developers.facebook.com con il prodotto "Instagram API with Instagram login", l'account aggiunto
+  come tester (accettare l'invito da Instagram, Impostazioni > App e siti web), poi "Generate token"
+  in "API setup with Instagram login" con i permessi `instagram_business_basic` e
+  `instagram_business_content_publish`. `python -m publisher.auth instagram <token>` controlla il
+  token e stampa `INSTAGRAM_TOKEN` e `INSTAGRAM_USER_ID` per il `.env`. Il token dura 60 giorni: il
+  publisher lo rinnova da solo ogni settimana (in `/data/instagram_token.json`), basta che resti acceso.
 
 Avvio: `docker compose --profile ortixify --profile publisher up -d --build`.

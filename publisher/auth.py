@@ -1,4 +1,4 @@
-"""One-off OAuth logins, run on the laptop: python -m publisher.auth youtube|nostr [bunker://...]. Prints the .env lines."""
+"""One-off logins: python -m publisher.auth youtube|nostr [bunker://...]|instagram [token]. Prints the .env lines."""
 import http.server
 import os
 import secrets
@@ -96,6 +96,20 @@ def nostr() -> None:
           f"NOSTR_BUNKER={uri}\nNOSTR_CLIENT_KEY={client.secret.hex()}\nNOSTR_NSEC=")
 
 
+def instagram() -> None:
+    """Takes the long-lived token that the Meta app dashboard generates for the account (Instagram API with
+    Instagram Login > Generate token) and prints the .env lines; the publisher refreshes it from then on."""
+    token = sys.argv[2] if len(sys.argv) > 2 else _need("INSTAGRAM_TOKEN")
+    r = requests.get("https://graph.instagram.com/me", timeout=30,
+                     params={"fields": "user_id,username,account_type", "access_token": token})
+    if r.status_code >= 400:
+        sys.exit(f"Token rifiutato: {r.text[:300]}")
+    me = r.json()
+    if me.get("account_type") not in ("BUSINESS", "MEDIA_CREATOR"):
+        print(f"Attenzione: @{me.get('username')} è {me.get('account_type')}, serve un account professionale (creator o business).")
+    print(f"\nCollegato: @{me.get('username')}\n\nINSTAGRAM_TOKEN={token}\nINSTAGRAM_USER_ID={me['user_id']}")
+
+
 PERMS = "sign_event:1,sign_event:21,sign_event:22,sign_event:24242,get_public_key"
 
 
@@ -138,4 +152,4 @@ def _wait_nostrconnect(n, client, relays: list[str], secret: str, timeout: float
 
 
 if __name__ == "__main__":
-    {"youtube": youtube, "nostr": nostr}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+    {"youtube": youtube, "nostr": nostr, "instagram": instagram}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

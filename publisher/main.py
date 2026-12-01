@@ -10,11 +10,11 @@ from zoneinfo import ZoneInfo
 from . import config, media, post_file, recap, texts
 from .media import Video
 from .notify import notify
-from .platforms import nostr, telegram, telegram_story, youtube
+from .platforms import instagram, nostr, telegram, telegram_story, youtube
 
-ORDER = ["youtube", "shorts", "nostr", "nostr_storia", "telegram", "storia"]
+ORDER = ["youtube", "shorts", "nostr", "nostr_storia", "instagram", "instagram_storia", "telegram", "storia"]
 # No scheduled posts on these: they wait here until `programma`.
-WAIT_FOR_SCHEDULE = ("nostr", "nostr_storia", "telegram", "storia")
+WAIT_FOR_SCHEDULE = ("nostr", "nostr_storia", "instagram", "instagram_storia", "telegram", "storia")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _sizes: dict[str, tuple[int, float]] = {}
 
@@ -54,6 +54,7 @@ def _workdir(folder: str) -> str:
 
 AVAILABLE = {"youtube": lambda: youtube.available(), "shorts": lambda: youtube.available(),
              "nostr": lambda: nostr.available(), "nostr_storia": lambda: nostr.available(),
+             "instagram": lambda: instagram.available(), "instagram_storia": lambda: instagram.available(),
              "telegram": lambda: telegram.available(), "storia": lambda: telegram_story.available()}
 
 
@@ -64,6 +65,8 @@ def _applicable(horizontal: Video | None, vertical: Video | None) -> list[str]:
         "shorts": vertical is not None and vertical.duration <= config.SHORTS_MAX_SECONDS,
         "nostr": horizontal is not None,
         "nostr_storia": vertical is not None,
+        "instagram": (vertical or horizontal) is not None,
+        "instagram_storia": vertical is not None and vertical.duration <= instagram.STORY_SECONDS[1],
         # Opt-in: the channel gets only what the author adds to `piattaforme` by hand.
         "telegram": False,
         "storia": False,
@@ -129,6 +132,20 @@ def _nostr_upload(video: Video, work: str) -> str:
     return media.shrink(video, os.path.join(work, f"nostr-{'v' if video.vertical else 'h'}.mp4"), config.BLOSSOM_MAX_BYTES)
 
 
+def _instagram_upload(video: Video, work: str, max_bytes: int) -> str:
+    return media.shrink(video, os.path.join(work, f"instagram-{'v' if video.vertical else 'h'}-{max_bytes >> 20}.mp4"), max_bytes)
+
+
+def _instagram_text(post: dict) -> str:
+    p = post.get("instagram") or {}
+    if p.get("text"):
+        return instagram.caption(p["text"], p.get("hashtags") or [])
+    n = post.get("nostr") or {}
+    if n.get("text"):
+        return instagram.caption(n["text"], p.get("hashtags") or n.get("hashtags") or [])
+    return instagram.caption(_short_title(post) or (post.get("youtube") or {}).get("title", ""), [])
+
+
 def _publish_one(platform: str, folder: str, post: dict, language: str, done: dict,
                  horizontal: Video | None, vertical: Video | None) -> tuple[str, list[str]]:
     if not AVAILABLE[platform]():
@@ -164,6 +181,14 @@ def _publish_one(platform: str, folder: str, post: dict, language: str, done: di
         hashtags = p.get("hashtags") or (post.get("nostr") or {}).get("hashtags") or []
         thumb = media.thumbnail(vertical, os.path.join(work, "thumb-v.jpg"))
         return nostr.post_story(vertical, caption, hashtags, thumb, lambda v: _nostr_upload(v, work)), []
+    if platform == "instagram":
+        # Instagram is vertical first: the 9:16 cut when there is one.
+        return instagram.post_reel(vertical or horizontal, _instagram_text(post),
+                                   lambda v, limit: _instagram_upload(v, work, limit)), []
+    if platform == "instagram_storia":
+        if not vertical:
+            raise RuntimeError("nessun video verticale nella cartella")
+        return instagram.post_story(vertical, lambda v, limit: _instagram_upload(v, work, limit)), []
     if platform == "telegram":
         p = post.get("telegram") or {}
         text, follow_up = (p["text"], "") if p.get("text") else telegram.caption(post["shorts"]["title"], post["shorts"]["description"])
@@ -247,8 +272,13 @@ def handle(folder: str) -> None:
 def main() -> None:
     os.makedirs(config.WORK_DIR, exist_ok=True)
     print(f"Watching {config.WATCH_DIR}; platforms: youtube={youtube.available()} "
-          f"nostr={nostr.available()} telegram={telegram.available()}")
+          f"nostr={nostr.available()} instagram={instagram.available()} telegram={telegram.available()}")
     while True:
+        try:
+            instagram.keep_alive()
+        except Exception as e:
+            traceback.print_exc()
+            notify(f"❌ Rinnovo token Instagram: {e}")
         try:
             link = recap.maybe_post()
             if link:

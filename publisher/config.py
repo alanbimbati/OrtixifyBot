@@ -42,4 +42,9 @@ TELEGRAM_API_ID = _env("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = _env("TELEGRAM_API_HASH")
 TELEGRAM_USER_SESSION = _env("TELEGRAM_USER_SESSION")
 
+# Long-lived token of a professional account (Instagram API with Instagram Login): python -m publisher.auth instagram.
+INSTAGRAM_TOKEN = _env("INSTAGRAM_TOKEN")
+INSTAGRAM_USER_ID = _env("INSTAGRAM_USER_ID")
+INSTAGRAM_API_VERSION = _env("INSTAGRAM_API_VERSION", "v24.0")
+
 SHORTS_MAX_SECONDS = 180

@@ -102,6 +102,8 @@ services:
       NOSTR_RELAYS: ${NOSTR_RELAYS:-wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net}
       BLOSSOM_SERVER: ${BLOSSOM_SERVER:-https://blossom.primal.net}
       NOSTR_STORY_HOURS: ${NOSTR_STORY_HOURS:-24}
+      INSTAGRAM_TOKEN: ${INSTAGRAM_TOKEN:-}
+      INSTAGRAM_USER_ID: ${INSTAGRAM_USER_ID:-}
       TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
       TELEGRAM_USER_SESSION: ${TELEGRAM_USER_SESSION:-}

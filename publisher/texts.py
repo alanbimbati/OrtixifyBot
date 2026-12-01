@@ -17,6 +17,7 @@ SCHEMA = _obj(
                  category={"type": "string", "enum": list(CATEGORIES)}),
     shorts=_obj(title=_STR, description=_STR),
     nostr=_obj(title=_STR, text=_STR, hashtags={"type": "array", "items": _STR}),
+    instagram=_obj(text=_STR, hashtags={"type": "array", "items": _STR}),
 )
 
 SYSTEM = f"""You write the posts that accompany one video published on several platforms by its author.
@@ -40,7 +41,10 @@ and turning viewers into subscribers/followers.
   end; description 1-2 lines, then exactly the line "▶️ Video completo: {{video_lungo}}" (the
   placeholder is replaced with the link of the horizontal video), then the credits if the notes ask for them.
 - nostr: title at most 70 characters; text a short note (at most 600 characters) for a Bitcoin/free-tech
-  minded audience; hashtags without the # sign, 2-5 of them, lowercase."""
+  minded audience; hashtags without the # sign, 2-5 of them, lowercase.
+- instagram (a Reel): text at most 1000 characters, a hook in the first line (only that shows before
+  "more"), short paragraphs, no links (they are not clickable there: say "link in bio" instead), a
+  question for the comments; hashtags without the # sign, 3-8 of them, from specific to broad."""
 
 
 def write_posts(transcript: str, language: str, notes: str, durations: dict[str, float]) -> dict:
