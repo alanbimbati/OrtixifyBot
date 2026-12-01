@@ -1,6 +1,7 @@
 import html
 import json
 import re
+import subprocess
 
 import requests
 
@@ -103,8 +104,12 @@ def post(video: Video, title: str, body: str, credits: str = "", youtube_url: st
              "duration": round(video.duration), "supports_streaming": True}
     files = {"video": open(video.path, "rb")}
     if cover:
-        media["cover"] = "attach://cover"
-        files["cover"] = open(cover, "rb")
+        # Telegram only makes its own small thumbnail for short files: a long video stays black until downloaded.
+        thumb = cover.rsplit(".", 1)[0] + "-thumb.jpg"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", cover, "-vf",
+                        "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", "4", thumb], check=True)
+        media.update(cover="attach://cover", thumbnail="attach://thumb")
+        files.update(cover=open(cover, "rb"), thumb=open(thumb, "rb"))
     rich = {"html": rich_html(title, linkify(body), credits), "media": [{"id": "v", "media": media}]}
     try:
         r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendRichMessage", timeout=600, data={
