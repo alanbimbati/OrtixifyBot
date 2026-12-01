@@ -15,6 +15,8 @@ from .platforms import instagram, nostr, telegram, telegram_story, youtube
 ORDER = ["youtube", "shorts", "nostr", "nostr_storia", "instagram", "instagram_storia", "telegram", "storia"]
 # No scheduled posts on these: they wait here until `programma`.
 WAIT_FOR_SCHEDULE = ("nostr", "nostr_storia", "instagram", "instagram_storia", "telegram", "storia")
+# Alan's rule: on the channel at most one new post and one story a day.
+ONE_PER_DAY = ("telegram", "storia")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _sizes: dict[str, tuple[int, float]] = {}
 
@@ -111,6 +113,32 @@ def _publish_at(post: dict) -> str:
 def _due(post: dict) -> bool:
     when = str(post.get("programma") or "").strip()
     return not when or datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=ZoneInfo(config.TIMEZONE)).timestamp() <= time.time()
+
+
+def _used_today(platform: str, folder: str) -> bool:
+    today = time.strftime("%Y-%m-%d")
+    for root in (config.WATCH_DIR, config.DONE_DIR):
+        for n in os.listdir(root) if os.path.isdir(root) else []:
+            other = os.path.join(root, n)
+            if other == folder or n.startswith(("_", ".")) or not os.path.isdir(other):
+                continue
+            done = (post_file.read_state(other).get("piattaforme") or {}).get(platform) or {}
+            if done.get("url") and str(done.get("quando", "")).startswith(today):
+                return True
+    return False
+
+
+def _held(platform: str, folder: str, post: dict) -> bool:
+    """A channel post or story waits for the first free day, at the time of day of its `programma`."""
+    if platform not in ONE_PER_DAY:
+        return False
+    when = str(post.get("programma") or "").strip()
+    early = bool(when) and datetime.now(ZoneInfo(config.TIMEZONE)).strftime("%H:%M") < when[-5:]
+    return early or _used_today(platform, folder)
+
+
+def _waiting(folder: str, post: dict, pending: list[str]) -> list[str]:
+    return [p for p in pending if p in WAIT_FOR_SCHEDULE and (not _due(post) or _held(p, folder, post))]
 
 
 def _thumbnail_image(folder: str) -> str | None:
@@ -212,7 +240,7 @@ def publish(folder: str, post: dict, state: dict, paths: list[str]) -> None:
     name = os.path.basename(folder)
     done = state.setdefault("piattaforme", {})
     pending = [p for p in post.get("piattaforme") or [] if not (done.get(p) or {}).get("url")]
-    waiting = [p for p in pending if p in WAIT_FOR_SCHEDULE and not _due(post)]
+    waiting = _waiting(folder, post, pending)
     pending = [p for p in pending if p not in waiting]
     horizontal, vertical = _pick(paths)
     state["fase"] = "pubblicazione"
@@ -271,8 +299,11 @@ def handle(folder: str) -> None:
     # A failure is retried only when the author saves post.yaml again, never in a loop.
     if state.get("fase") in ("errori", "errore", "pubblicazione") and state.get("tentativo_su_post_salvato_il", 0) >= post_file.post_mtime(folder):
         return
-    if state.get("fase") == "programmato" and not _due(post) and state.get("tentativo_su_post_salvato_il", 0) >= post_file.post_mtime(folder):
-        return
+    if state.get("fase") == "programmato" and state.get("tentativo_su_post_salvato_il", 0) >= post_file.post_mtime(folder):
+        done = state.get("piattaforme") or {}
+        pending = [p for p in post.get("piattaforme") or [] if not (done.get(p) or {}).get("url")]
+        if len(_waiting(folder, post, pending)) == len(pending):
+            return
     publish(folder, post, state, paths)
 
 

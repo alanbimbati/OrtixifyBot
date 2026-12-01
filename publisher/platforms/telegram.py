@@ -18,7 +18,7 @@ def available() -> bool:
 
 def _credits(lines: list[str]) -> str:
     # CC licences need attribution even in a channel post; public domain does not, and the YouTube block is too long.
-    photos, music = [], ""
+    photos, music, quotes = [], "", ""
     for line in lines:
         m = re.match(r"-\s*(.+?)\s+–\s+(.+?)\s+–\s+(.+)$", line.strip())
         if m and not re.search(r"public domain|pubblico dominio|cc0", m.group(3), re.I):
@@ -27,7 +27,9 @@ def _credits(lines: list[str]) -> str:
                 photos.append(f"{author} ({m.group(3)})")
         elif line.lower().startswith("musica:"):
             music = "🎵 Musica: " + line.split(":", 1)[1].strip()
-    return "\n".join(x for x in (music, "📷 Foto (Wikimedia Commons): " + ", ".join(photos) if photos else "") if x)
+        elif line.lower().startswith("citazioni:"):
+            quotes = "💬 Citazioni: " + line.split(":", 1)[1].strip()
+    return "\n".join(x for x in (music, "📷 Foto (Wikimedia Commons): " + ", ".join(photos) if photos else "", quotes) if x)
 
 
 def parts(title: str, description: str) -> tuple[str, str, str]:
