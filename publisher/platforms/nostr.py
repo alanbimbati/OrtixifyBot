@@ -285,24 +285,36 @@ def publish(events: list[dict]) -> list[str]:
     return accepted
 
 
-def post(horizontal: Video | None, vertical: Video | None, texts: dict, thumb: str | None, upload_path) -> str:
-    """upload_path(video) gives the file to upload (a smaller copy when the original exceeds the server's limit)."""
-    hashtags = [h.lstrip("#").lower() for h in texts.get("hashtags", [])]
+def _hashtags(texts: dict) -> list[str]:
+    return [h.lstrip("#").lower() for h in texts.get("hashtags", [])]
+
+
+def post_video(horizontal: Video, texts: dict, thumb: str | None, upload_path) -> str:
+    """Horizontal video in the feed: kind 21 (NIP-71) plus the same video as a kind 1 note.
+    upload_path(video) gives the file to upload (a smaller copy when the original exceeds the server's limit)."""
+    hashtags = _hashtags(texts)
     title, text = texts["title"], texts["text"]
     with signer() as s:
         image = blossom_upload(thumb, "image/jpeg", s)["url"] if thumb else ""
-        published_at = str(int(time.time()))
-        events = []
-        main = None
-        for video, kind in ((horizontal, 21), (vertical, 22)):
-            if not video:
-                continue
-            blob = blossom_upload(upload_path(video), "video/mp4", s)
-            main = main or (video, blob)
-            tags = [["title", title], ["published_at", published_at], ["alt", title], _imeta(video, blob, image)]
-            events.append(s.sign(kind, text, tags + [["t", h] for h in hashtags]))
+        blob = blossom_upload(upload_path(horizontal), "video/mp4", s)
+        tags = [["title", title], ["published_at", str(int(time.time()))], ["alt", title], _imeta(horizontal, blob, image)]
+        video = s.sign(21, text, tags + [["t", h] for h in hashtags])
         # Most clients only show kind 1 notes: the same video as a plain note reaches them too.
-        note = f"{text}\n\n{main[1]['url']}" + ("\n\n" + " ".join(f"#{h}" for h in hashtags) if hashtags else "")
-        events.append(s.sign(1, note, [_imeta(*main, image)] + [["t", h] for h in hashtags]))
+        note = f"{text}\n\n{blob['url']}" + ("\n\n" + " ".join(f"#{h}" for h in hashtags) if hashtags else "")
+        events = [video, s.sign(1, note, [_imeta(horizontal, blob, image)] + [["t", h] for h in hashtags])]
     relays = publish(events)
     return f"https://njump.me/{bech32_encode('note', bytes.fromhex(events[-1]['id']))} ({len(relays)} relay)"
+
+
+def post_story(vertical: Video, caption: str, hashtags: list[str], thumb: str | None, upload_path) -> str:
+    """Vertical video as a story: kind 22 only (short-video clients), no kind 1 note in the feed,
+    and a NIP-40 expiration like a Telegram story unless NOSTR_STORY_HOURS is 0."""
+    with signer() as s:
+        image = blossom_upload(thumb, "image/jpeg", s)["url"] if thumb else ""
+        blob = blossom_upload(upload_path(vertical), "video/mp4", s)
+        tags = [["title", caption], ["published_at", str(int(time.time()))], ["alt", caption], _imeta(vertical, blob, image)]
+        if config.NOSTR_STORY_HOURS:
+            tags.append(["expiration", str(int(time.time()) + config.NOSTR_STORY_HOURS * 3600)])
+        event = s.sign(22, caption, tags + [["t", h.lstrip("#").lower()] for h in hashtags])
+    relays = publish([event])
+    return f"https://njump.me/{bech32_encode('note', bytes.fromhex(event['id']))} ({len(relays)} relay)"

@@ -32,6 +32,8 @@ NOSTR_NSEC = _env("NOSTR_NSEC")
 NOSTR_BUNKER = _env("NOSTR_BUNKER")
 NOSTR_CLIENT_KEY = _env("NOSTR_CLIENT_KEY")
 NOSTR_RELAYS = [r.strip() for r in _env("NOSTR_RELAYS", "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net").split(",") if r.strip()]
+# nostr_storia: hours before relays drop the story (NIP-40); 0 keeps it forever.
+NOSTR_STORY_HOURS = int(_env("NOSTR_STORY_HOURS", "24"))
 BLOSSOM_SERVER = _env("BLOSSOM_SERVER", "https://blossom.primal.net").rstrip("/")
 BLOSSOM_MAX_BYTES = int(_env("BLOSSOM_MAX_MB", "500")) * 1024 * 1024
 

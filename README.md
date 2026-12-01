@@ -154,7 +154,10 @@ sincronizzata con Syncthing.
 |---|---|---|
 | youtube | orizzontale | |
 | shorts | verticale | solo se dura al massimo 3 minuti |
-| nostr | entrambi | kind 21 + kind 22 (NIP-71) e una nota kind 1, file su Blossom |
+| nostr | orizzontale | kind 21 (NIP-71) + la stessa cosa come nota kind 1 nel feed, file su Blossom |
+| nostr_storia | verticale | storia: solo kind 22 (client di video brevi), niente nota nel feed, scade dopo `NOSTR_STORY_HOURS` (24, 0 = mai); didascalia da `nostr_storia.text` o dal titolo Shorts |
+
+`nostr`, `nostr_storia`, `telegram` e `storia` non hanno uscite programmate: con `programma` aspettano sul Pi fino a quell'ora.
 
 Su YouTube, per farsi trovare e seguire: titolo con la parola chiave in testa, prime righe della
 descrizione pensate per la ricerca, capitoli (video di almeno 3 minuti), 3 hashtag, 10-15 tag,
@@ -176,8 +179,8 @@ aggiunte le credenziali, salvare di nuovo `post.yaml` la ritenta. Credenziali:
   `nostrconnect://` (e un QR se c'è `qrencode`) da incollare nell'app che custodisce la chiave
   (Amber, nsec.app...); in alternativa gli si passa un `bunker://` copiato dall'app. Una volta
   approvato stampa `NOSTR_BUNKER` e `NOSTR_CLIENT_KEY` per il `.env` (la client key è usa e getta:
-  revocandola nell'app il Pi non firma più). Ogni pubblicazione chiede 6 firme (3 upload Blossom,
-  kind 21/22/1): nell'app conviene concedere "sempre" a questi kind, altrimenti vanno approvate a
+  revocandola nell'app il Pi non firma più). Il video orizzontale chiede 4 firme (2 upload Blossom,
+  kind 21 e 1), la storia 3 (2 upload, kind 22): nell'app conviene concedere "sempre" a questi kind, altrimenti vanno approvate a
   mano entro 2 minuti. In alternativa `NOSTR_NSEC` (nsec o hex). Poi `NOSTR_RELAYS`, `BLOSSOM_SERVER`.
 
 Avvio: `docker compose --profile ortixify --profile publisher up -d --build`.
