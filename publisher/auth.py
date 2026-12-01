@@ -49,7 +49,7 @@ def youtube() -> None:
     url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
         "client_id": client_id, "redirect_uri": REDIRECT, "response_type": "code", "state": state,
         # force-ssl on top of upload: captions, thumbnails, playlists and the channel's own handle.
-        "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl",
+        "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/yt-analytics.readonly",
         "access_type": "offline", "prompt": "consent",
     })
     code = _wait_for_code(url, state)

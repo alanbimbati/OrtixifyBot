@@ -7,7 +7,7 @@ import traceback
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config, media, post_file, recap, texts
+from . import config, insights, media, post_file, recap, texts
 from .media import Video
 from .notify import notify
 from .platforms import instagram, nostr, telegram, telegram_story, youtube
@@ -324,6 +324,11 @@ def main() -> None:
         except Exception as e:
             traceback.print_exc()
             notify(f"❌ Riepilogo settimanale: {e}")
+        try:
+            insights.maybe_send()
+        except Exception as e:
+            traceback.print_exc()
+            notify(f"❌ Prossimo argomento della settimana: {e}")
         for entry in sorted(os.listdir(config.WATCH_DIR)):
             folder = os.path.join(config.WATCH_DIR, entry)
             if entry.startswith(("_", ".")) or not os.path.isdir(folder):

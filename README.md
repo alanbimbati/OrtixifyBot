@@ -161,6 +161,8 @@ sincronizzata con Syncthing.
 
 Sul canale ogni video esce come rich message: video con copertina, titolo in grassetto, paragrafo che inizia con un'emoji, crediti in un menu a tendina chiuso. La domenica il riepilogo elenca i video della settimana e sotto ognuno i suoi short (collegati dal link «Video completo»).
 
+La domenica dalle 20:00 il publisher manda in privato all'admin il prossimo argomento da trattare, scelto da Claude sui numeri di YouTube (pubblici; con Analytics se il login YouTube include `yt-analytics.readonly`) e sulle visualizzazioni dei post del canale; le proposte passate restano in `/data/insights_history.json`.
+
 `nostr`, `nostr_storia`, `instagram`, `instagram_storia`, `telegram` e `storia` non hanno uscite programmate: con `programma` aspettano sul Pi fino a quell'ora.
 
 Su YouTube, per farsi trovare e seguire: titolo con la parola chiave in testa, prime righe della
