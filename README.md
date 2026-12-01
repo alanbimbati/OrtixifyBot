@@ -159,6 +159,8 @@ sincronizzata con Syncthing.
 | instagram | verticale (orizzontale se manca) | Reel anche nel feed, da 3 s a 15 min; testo da `instagram.text`/`instagram.hashtags`, altrimenti quello di `nostr` |
 | instagram_storia | verticale | storia, al massimo 60 s; l'API non accetta didascalie sulle storie |
 
+Sul canale ogni video esce come rich message: video con copertina, titolo in grassetto, paragrafo che inizia con un'emoji, crediti in un menu a tendina chiuso. La domenica il riepilogo elenca i video della settimana e sotto ognuno i suoi short (collegati dal link «Video completo»).
+
 `nostr`, `nostr_storia`, `instagram`, `instagram_storia`, `telegram` e `storia` non hanno uscite programmate: con `programma` aspettano sul Pi fino a quell'ora.
 
 Su YouTube, per farsi trovare e seguire: titolo con la parola chiave in testa, prime righe della

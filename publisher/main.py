@@ -191,9 +191,16 @@ def _publish_one(platform: str, folder: str, post: dict, language: str, done: di
         return instagram.post_story(vertical, lambda v, limit: _instagram_upload(v, work, limit)), []
     if platform == "telegram":
         p = post.get("telegram") or {}
-        text, follow_up = (p["text"], "") if p.get("text") else telegram.caption(post["shorts"]["title"], post["shorts"]["description"])
+        shorts = post.get("shorts") or {}
+        title, body, credits = telegram.parts(shorts.get("title", ""), shorts.get("description", ""))
+        if p.get("text"):
+            title, body = telegram.split_text(p["text"])
+        if not credits:
+            credits = telegram.parts("", (post.get("youtube") or {}).get("description", ""))[2]
         youtube_url = (done.get("youtube") or done.get("shorts") or {}).get("url", "")
-        return telegram.post(vertical or horizontal, text, follow_up, youtube_url), []
+        video = vertical or horizontal
+        cover = _thumbnail_image(folder) or media.thumbnail(video, os.path.join(work, "cover.jpg"))
+        return telegram.post(video, title, body, credits, youtube_url, cover), []
     if platform == "storia":
         p = post.get("storia") or {}
         caption = p.get("text") or _short_title(post)

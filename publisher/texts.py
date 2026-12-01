@@ -38,7 +38,8 @@ and turning viewers into subscribers/followers.
     misspellings or English variants of the main keyword.
   - category: the YouTube category id that fits best: {CATEGORIES}.
 - shorts (the vertical video): title at most 70 characters with the main keyword and #Shorts at the
-  end; description 1-2 lines, then exactly the line "▶️ Video completo: {{video_lungo}}" (the
+  end; description 1-2 lines opening with one emoji that fits the topic (it also opens the
+  Telegram channel post), then exactly the line "▶️ Video completo: {{video_lungo}}" (the
   placeholder is replaced with the link of the horizontal video), then the credits if the notes ask for them.
 - nostr: title at most 70 characters; text a short note (at most 600 characters) for a Bitcoin/free-tech
   minded audience; hashtags without the # sign, 2-5 of them, lowercase.

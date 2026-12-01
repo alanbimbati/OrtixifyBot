@@ -7,7 +7,6 @@ import requests
 from .. import config
 from ..media import Video
 
-CAPTION_MAX = 1024
 CHANNEL_URL = "https://t.me/AlanBimbatiBlog"
 YOUTUBE_LINK = re.compile(r"https://(?:youtu\.be/|(?:www\.)?youtube\.com/(?:watch\?v=|shorts/))[\w-]+")
 
@@ -30,8 +29,8 @@ def _credits(lines: list[str]) -> str:
     return "\n".join(x for x in (music, "📷 Foto (Wikimedia Commons): " + ", ".join(photos) if photos else "") if x)
 
 
-def caption(title: str, description: str) -> tuple[str, str]:
-    """The Shorts text reshaped for the channel, plus the credits on their own when they push it past Telegram's limit."""
+def parts(title: str, description: str) -> tuple[str, str, str]:
+    """The Shorts text reshaped for the channel: title, body (Telegram HTML) and credits (plain lines)."""
     lines = description.splitlines()
     intro = []
     for line in lines:
@@ -41,13 +40,15 @@ def caption(title: str, description: str) -> tuple[str, str]:
     credits = lines[lines.index("Crediti") + 1:] if "Crediti" in lines else []
     tags = " ".join(t for t in (lines[-1].split() if lines and lines[-1].startswith("#") else []) if t.lower() != "#shorts")
     title = re.sub(r"\s*#shorts\b", "", title, flags=re.I).strip()
-    head = [f"<b>{html.escape(title)}</b>", html.escape("\n".join(intro).strip())]
-    cred = _credits(credits)
-    cred = f"<i>{html.escape(cred)}</i>" if cred else ""
-    text = "\n\n".join(p for p in head + [cred, tags] if p)
-    if len(text) <= CAPTION_MAX:
-        return text, ""
-    return "\n\n".join(p for p in head + [tags] if p)[:CAPTION_MAX], cred[:4000]
+    body = "\n\n".join(p for p in (html.escape("\n".join(intro).strip()), tags) if p)
+    return title, body, _credits(credits)
+
+
+def split_text(text: str) -> tuple[str, str]:
+    """A hand-written channel text: its first line is the title, the rest the body."""
+    lines = text.strip().splitlines()
+    title = html.unescape(re.sub(r"<[^>]+>", "", lines[0])).strip() if lines else ""
+    return title, "\n".join(lines[1:]).strip()
 
 
 _LABELLED = re.compile(r"^([^\w\n]*)([^\n:<>]*\w[^\n:<>]*?):\s*(https?://[^\s<]+)[ \t]*$", re.M)
@@ -82,24 +83,38 @@ def _buttons(youtube_url: str) -> str:
     return json.dumps({"inline_keyboard": rows + [[{"text": "📲 Seguimi sul canale", "url": CHANNEL_URL}]]})
 
 
-def post(video: Video, text: str, follow_up: str = "", youtube_url: str = "") -> str:
-    """`text` is Telegram HTML: bold title, links; a button row opens YouTube and the channel."""
-    text, button_url = with_youtube(text, youtube_url)
-    text, follow_up = linkify(text), linkify(follow_up)
-    with open(video.path, "rb") as f:
-        r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendVideo", timeout=600, data={
-            "chat_id": config.TELEGRAM_CHANNEL, "caption": text, "parse_mode": "HTML", "reply_markup": _buttons(button_url),
-            "width": video.width, "height": video.height, "duration": round(video.duration), "supports_streaming": "true",
-        }, files={"video": f})
+def rich_html(title: str, body: str, credits: str, video_id: str = "v") -> str:
+    """Video, bold title, a paragraph opening with an emoji, then the credits in a dropdown closed by default."""
+    paras = [x.strip() for x in re.split(r"\n\s*\n", body) if x.strip()]
+    if paras and re.match(r"[\w«\"'(]", re.sub(r"<[^>]+>", "", paras[0])):
+        paras[0] = "🎬 " + paras[0]
+    out = [f'<video src="tg://video?id={video_id}"></video>', f"<p><b>{html.escape(title)}</b></p>"]
+    out += [f"<p>{x.replace(chr(10), '<br>')}</p>" for x in paras]
+    if credits:
+        out.append("<details><summary>📜 Crediti</summary>"
+                   + "".join(f"<p>{html.escape(c)}</p>" for c in credits.splitlines() if c.strip()) + "</details>")
+    return "\n".join(out)
+
+
+def post(video: Video, title: str, body: str, credits: str = "", youtube_url: str = "", cover: str | None = None) -> str:
+    """A rich message, so the credits can sit in a dropdown; `cover` avoids the black first frame as preview."""
+    body, button_url = with_youtube(body, youtube_url)
+    media = {"type": "video", "media": "attach://video", "width": video.width, "height": video.height,
+             "duration": round(video.duration), "supports_streaming": True}
+    files = {"video": open(video.path, "rb")}
+    if cover:
+        media["cover"] = "attach://cover"
+        files["cover"] = open(cover, "rb")
+    rich = {"html": rich_html(title, linkify(body), credits), "media": [{"id": "v", "media": media}]}
+    try:
+        r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendRichMessage", timeout=600, data={
+            "chat_id": config.TELEGRAM_CHANNEL, "rich_message": json.dumps(rich), "reply_markup": _buttons(button_url),
+        }, files=files)
+    finally:
+        for f in files.values():
+            f.close()
     body = r.json()
     if not body.get("ok"):
         raise RuntimeError(f"Telegram: {body.get('description') or r.text[:300]}")
     chat = body["result"]["chat"]
-    if follow_up:
-        r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendMessage", timeout=60, data={
-            "chat_id": config.TELEGRAM_CHANNEL, "text": follow_up, "parse_mode": "HTML", "disable_web_page_preview": "true",
-            "reply_to_message_id": body["result"]["message_id"],
-        })
-        if not r.json().get("ok"):
-            raise RuntimeError(f"Telegram, crediti: {r.text[:300]}")
     return f"https://t.me/{chat.get('username') or 'c/' + str(chat['id'])[4:]}/{body['result']['message_id']}"
