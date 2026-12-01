@@ -305,8 +305,19 @@ def _without_custom_emoji(data: dict) -> dict:
     return {k: _TG_EMOJI.sub(r"\1", v) if isinstance(v, str) else v for k, v in data.items()}
 
 
+class ChatUnreachable(RuntimeError):
+    pass
+
+
+_UNREACHABLE_RE = re.compile(r"bot was blocked by the user|user is deactivated|bot was kicked", re.I)
+# Chats that blocked the bot mid-delivery: the remaining photo/video/audio would each fail again, slowly.
+_unreachable_chats: set[str] = set()
+
+
 def _tg_post(method: str, data: dict, files: Optional[dict] = None, *, timeout_s: int) -> dict:
     url = f"{TG_API_BASE}/{method}"
+    if str(data.get("chat_id")) in _unreachable_chats:
+        raise ChatUnreachable(f"Chat {data.get('chat_id')} has blocked the bot")
     if str(data.get("chat_id")) in _plain_emoji_chats:
         data = _without_custom_emoji(data)
     target = getattr(_topic, "value", None)
@@ -318,6 +329,10 @@ def _tg_post(method: str, data: dict, files: Optional[dict] = None, *, timeout_s
     except Exception:
         raise RuntimeError(f"Telegram API non-JSON response (HTTP {resp.status_code}): {resp.text[:300]}")
     if not payload.get("ok"):
+        description = str(payload.get("description") or "")
+        if _UNREACHABLE_RE.search(description):
+            _unreachable_chats.add(str(data.get("chat_id")))
+            raise ChatUnreachable(f"Telegram API error {payload.get('error_code')}: {description}")
         plain = _without_custom_emoji(data)
         if plain != data:
             # The owner's Premium unlocks custom emoji only in private chats and groups, not channels:
@@ -605,6 +620,7 @@ def _requester(message: types.Message) -> tuple[int, str]:
 def _ensure_authorized(message: types.Message) -> bool:
     # Only private contacts count: the bot can write only to whoever started it.
     if message.from_user and message.chat.type == "private":
+        _unreachable_chats.discard(str(message.chat.id))
         storage.upsert_user(
             DB_PATH, 
             message.from_user.id, 
@@ -1467,6 +1483,8 @@ def _send_with_retry(fn, *args, **kwargs):
         except Exception as e:
             if not is_transient(e) or attempt == 5:
                 raise
+            if isinstance(e, ChatUnreachable):
+                raise
             last_exc = e
             time.sleep(min(10, attempt * 2))
     if last_exc:
@@ -1600,6 +1618,8 @@ def _send_video_or_document(
                 duration=duration, width=width, height=height,
             )
         except Exception as e:
+            if isinstance(e, ChatUnreachable):
+                raise
             last_exc = e
             # Se Telegram dice che il file è vuoto, come fallback prova come documento.
             if "file must be non-empty" in str(e):
@@ -1612,6 +1632,8 @@ def _send_video_or_document(
         try:
             return _tg_send_document_file(chat_id, file_path, caption, title)
         except Exception as e:
+            if isinstance(e, ChatUnreachable):
+                raise
             last_exc = e
             if attempt == 5:
                 break
@@ -1648,6 +1670,8 @@ def _send_audio(
                 thumb_path=thumb_path, duration=duration, performer=performer,
             )
         except Exception as e:
+            if isinstance(e, ChatUnreachable):
+                raise
             last_exc = e
             if attempt == 5:
                 break
@@ -1682,6 +1706,8 @@ def _send_thumbnail(chat_id: int, thumb_url: str, caption: str, yt_id: str, titl
             msg = _tg_send_photo_file(chat_id, thumb_path, caption, title)
             return msg, thumb_path
         except Exception as e:
+            if isinstance(e, ChatUnreachable):
+                raise
             last_exc = e
             if attempt == 5:
                 break
@@ -2797,6 +2823,11 @@ def _send_tweet(message: types.Message, url: str) -> bool:
         message.chat.id,
     )
     photos = [m["url"] for m in (tweet.get("media") or {}).get("photos") or [] if m.get("url")][:10]
+    _send_post(message, text, photos)
+    return True
+
+
+def _send_post(message: types.Message, text: str, photos: list) -> None:
     msg_id = _get_msg_id(message)
     reply_to = msg_id if msg_id and msg_id > 0 else None
     # A caption holds 1024 characters, a message 4096: a long post goes as text after the photos.
@@ -2808,17 +2839,39 @@ def _send_tweet(message: types.Message, url: str) -> bool:
             bot.send_media_group(message.chat.id, [types.InputMediaPhoto(p) for p in photos], reply_to_message_id=reply_to)
         bot.send_message(message.chat.id, text[:TEXT_LIMIT], parse_mode="HTML", disable_web_page_preview=True,
                          reply_to_message_id=reply_to)
+
+
+def _send_instagram(message: types.Message, url: str) -> bool:
+    post = articles.instagram_post(url)
+    if not post:
+        return False
+    # Telegram often fails to fetch from Instagram's CDN by URL: the photos go up as files.
+    photos = []
+    for photo_url in post.photos:
+        resp = requests.get(photo_url, timeout=30, headers={"User-Agent": articles.USER_AGENT})
+        if resp.ok and resp.content:
+            photos.append(resp.content)
+    if not photos:
+        return False
+    author = html.escape(post.author, quote=False)
+    head = f"<b>@{author}</b>\n\n" if author else ""
+    text = _with_sponsor_html(
+        f"{head}{html.escape(post.caption, quote=False)}\n\n{_source_html(url, post.author or 'Instagram')}",
+        message.chat.id,
+    )
+    _send_post(message, text, photos)
     return True
 
 
-_NO_VIDEO_RE = re.compile(r"No video could be found|Unsupported URL|There'?s no video|No media found|"
+_NO_VIDEO_RE = re.compile(r"No video could be found|Unsupported URL|There'?s no video|There is no video|No media found|"
                           r"Requested format is not available|no suitable formats", re.IGNORECASE)
 
 
 def _no_video(url: str, error: Exception) -> bool:
     # Outside YouTube a broken extractor mostly means a page without video, such as a Substack text post.
     return bool(_NO_VIDEO_RE.search(str(error))) or (
-        "Unable to extract" in str(error) and not re.search(r"(?://|\.)(?:youtube\.com|youtu\.be)/", url))
+        re.search(r"Unable to extract|No video formats found", str(error))
+        and not re.search(r"(?://|\.)(?:youtube\.com|youtu\.be)/", url))
 
 
 def _without_video(message: types.Message, url: str, error: Exception) -> bool:
@@ -2828,9 +2881,11 @@ def _without_video(message: types.Message, url: str, error: Exception) -> bool:
     try:
         if re.search(r"(?://|\.)(?:x|twitter)\.com/", url) and _send_tweet(message, url):
             return True
+        if re.search(r"(?://|\.)instagram\.com/", url) and _send_instagram(message, url):
+            return True
     except Exception as e:
         print(f"Post non letto ({url}): {e}")
-        _log_error("tweet", url, e, message.chat.type)
+        _log_error("post", url, e, message.chat.type)
     if storage.get_chat_settings(DB_PATH, message.chat.id)["articles"]:
         _send_article(message, url, video_tried=True)
         return True
@@ -3241,7 +3296,10 @@ def _process_download(task: DownloadTask) -> None:
         if not _UPCOMING_RE.search(str(e)):
             _log_error("subscription" if task.from_subscription else "download", url, e, message.chat.type)
         msg_id = _get_msg_id(message)
-        text = f"Errore: {str(e).removeprefix('ERROR: ')}"
+        # yt-dlp's "[extractor] id: " prefix means nothing to the user.
+        text = "Errore: " + re.sub(r"^(?:ERROR: )?(?:\[[\w:]+\] [^:\s]+: )?", "", str(e))
+        if "empty media response" in str(e):
+            text = "Instagram non mostra questo post senza login: è privato o ha limiti di età."
         if "confirm you" in str(e) and "not a bot" in str(e):
             _alert_bot_check()
             text = "YouTube sta bloccando i download dal server (verifica anti-bot). L'amministratore è avvisato: riprova più tardi."

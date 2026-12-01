@@ -73,7 +73,8 @@ def _send_farewell(stage: int) -> None:
             sent += 1
         except Exception as e:
             # Blocked the bot or left the group: retrying would fail the same way, and the summary counts it.
-            if getattr(e, "error_code", None) != 403:
+            # A bot account in the user list can never receive it either (USER_BOT_TO_BOT_DISABLED).
+            if getattr(e, "error_code", None) != 403 and "BOT_TO_BOT" not in str(e):
                 print(f"Farewell {stage} to {chat_id} failed: {e}")
             failed += 1
         with _db() as conn:

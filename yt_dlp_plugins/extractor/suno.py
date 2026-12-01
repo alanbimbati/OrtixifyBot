@@ -1,5 +1,6 @@
 # yt-dlp has no Suno extractor: found as a plugin because /app, which holds this package, is on sys.path.
 from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.networking import HEADRequest
 from yt_dlp.utils import ExtractorError, float_or_none, traverse_obj
 
 _SONG_PATH = r"/song/(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
@@ -20,6 +21,11 @@ class SunoIE(InfoExtractor):
         if not clip.get("video_url"):
             # Shown to the user as is.
             raise ExtractorError("Questa canzone Suno non è pubblica: Suno non ne dà un file scaricabile.", expected=True)
+        # Since late Nov 2026 Suno answers 403 for every song's file, leaving only the scrambled stream.
+        if not self._request_webpage(HEADRequest(clip["video_url"]), song_id, "Checking the song file",
+                                     errnote=False, fatal=False):
+            raise ExtractorError("Suno non permette più di scaricare questa canzone: offre solo l'ascolto sul suo sito.",
+                                 expected=True)
         formats = [{"url": clip["video_url"], "format_id": "mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}]
 
         return {
