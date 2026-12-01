@@ -712,6 +712,60 @@ def handle_whitelist_callback(call: types.CallbackQuery) -> None:
         bot.answer_callback_query(call.id, "Errore durante la gestione.")
 
 
+# Video previews sent by the editing pipeline (Claude) carry rv:<action>:<slug> buttons; the verdict and the
+# notes land in kv review:<slug>, which the pipeline reads back over ssh.
+def _review(slug: str) -> dict:
+    return json.loads(storage.get_kv(DB_PATH, f"review:{slug}") or "{}")
+
+
+def _save_review(slug: str, **changes) -> None:
+    r = _review(slug)
+    r.update(changes, ts=int(time.time()))
+    storage.set_kv(DB_PATH, f"review:{slug}", json.dumps(r, ensure_ascii=False))
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("rv:"))
+def handle_review_callback(call: types.CallbackQuery) -> None:
+    if call.from_user.id != ADMIN_USER_ID:
+        bot.answer_callback_query(call.id, "Non autorizzato.")
+        return
+    _, action, slug = (call.data or "").split(":", 2)
+    if action == "ok":
+        _save_review(slug, stato="approvato")
+        storage.set_kv(DB_PATH, "review_pending", "")
+        bot.answer_callback_query(call.id, "Approvato")
+        bot.send_message(call.message.chat.id, f"✅ «{slug}» approvato. Lo dico a Claude.")
+    elif action == "mod":
+        _save_review(slug, stato="modifiche")
+        storage.set_kv(DB_PATH, "review_pending", slug)
+        bot.answer_callback_query(call.id)
+        bot.send_message(call.message.chat.id, f"✏️ Scrivimi le modifiche per «{slug}», anche in più messaggi "
+                         "(con il minuto, se c'entra). Poi premi «Ho finito».",
+                         reply_markup=types.InlineKeyboardMarkup().add(
+                             types.InlineKeyboardButton("✔️ Ho finito", callback_data=f"rv:fine:{slug}")))
+    elif action == "fine":
+        storage.set_kv(DB_PATH, "review_pending", "")
+        n = len(_review(slug).get("note", []))
+        bot.answer_callback_query(call.id, "Fatto")
+        bot.send_message(call.message.chat.id, f"📝 {n} note salvate per «{slug}». Lo dico a Claude.")
+    else:
+        bot.answer_callback_query(call.id, "Azione non valida.")
+
+
+@bot.message_handler(
+    content_types=["text", "voice"],
+    func=lambda m: m.from_user.id == ADMIN_USER_ID and m.chat.type == "private"
+    and bool(storage.get_kv(DB_PATH, "review_pending")) and not (m.text or "").startswith("/"),
+)
+def handle_review_note(message: types.Message) -> None:
+    slug = storage.get_kv(DB_PATH, "review_pending")
+    note = message.text or f"[vocale file_id={message.voice.file_id}]"
+    _save_review(slug, note=_review(slug).get("note", []) + [note])
+    bot.reply_to(message, "Annotato ✍️",
+                 reply_markup=types.InlineKeyboardMarkup().add(
+                     types.InlineKeyboardButton("✔️ Ho finito", callback_data=f"rv:fine:{slug}")))
+
+
 SPONSOR_PERIOD_DAYS = storage.SPONSOR_PERIOD_S // 86400
 
 
