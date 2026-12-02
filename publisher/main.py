@@ -4,7 +4,7 @@ import re
 import shutil
 import time
 import traceback
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import config, insights, media, post_file, recap, texts
@@ -15,8 +15,11 @@ from .platforms import instagram, nostr, telegram, telegram_story, youtube
 ORDER = ["youtube", "shorts", "nostr", "nostr_storia", "instagram", "instagram_storia", "telegram", "storia"]
 # No scheduled posts on these: they wait here until `programma`.
 WAIT_FOR_SCHEDULE = ("nostr", "nostr_storia", "instagram", "instagram_storia", "telegram", "storia")
-# Alan's rule: on the channel at most one new post and one story a day.
+# Alan's rule: one video a day on the channel (post and/or its story), nothing at weekends or on holidays;
+# on Sunday only the weekly recap goes out.
 ONE_PER_DAY = ("telegram", "storia")
+# Italian public holidays besides Easter Monday.
+HOLIDAYS = {(1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)}
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _sizes: dict[str, tuple[int, float]] = {}
 
@@ -115,26 +118,43 @@ def _due(post: dict) -> bool:
     return not when or datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=ZoneInfo(config.TIMEZONE)).timestamp() <= time.time()
 
 
-def _used_today(platform: str, folder: str) -> bool:
+def _easter(year: int) -> date:
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = divmod(b, 4)
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+def _quiet_day(day: date) -> bool:
+    return day.weekday() >= 5 or (day.month, day.day) in HOLIDAYS or day == _easter(day.year) + timedelta(days=1)
+
+
+def _used_today(folder: str) -> bool:
     today = time.strftime("%Y-%m-%d")
     for root in (config.WATCH_DIR, config.DONE_DIR):
         for n in os.listdir(root) if os.path.isdir(root) else []:
             other = os.path.join(root, n)
             if other == folder or n.startswith(("_", ".")) or not os.path.isdir(other):
                 continue
-            done = (post_file.read_state(other).get("piattaforme") or {}).get(platform) or {}
-            if done.get("url") and str(done.get("quando", "")).startswith(today):
+            done = post_file.read_state(other).get("piattaforme") or {}
+            if any((done.get(p) or {}).get("url") and str(done[p].get("quando", "")).startswith(today) for p in ONE_PER_DAY):
                 return True
     return False
 
 
 def _held(platform: str, folder: str, post: dict) -> bool:
-    """A channel post or story waits for the first free day, at the time of day of its `programma`."""
+    """A channel post or story waits for the first free working day, at the time of day of its `programma`."""
     if platform not in ONE_PER_DAY:
         return False
+    now = datetime.now(ZoneInfo(config.TIMEZONE))
     when = str(post.get("programma") or "").strip()
-    early = bool(when) and datetime.now(ZoneInfo(config.TIMEZONE)).strftime("%H:%M") < when[-5:]
-    return early or _used_today(platform, folder)
+    early = bool(when) and now.strftime("%H:%M") < when[-5:]
+    return early or _quiet_day(now.date()) or _used_today(folder)
 
 
 def _waiting(folder: str, post: dict, pending: list[str]) -> list[str]:
