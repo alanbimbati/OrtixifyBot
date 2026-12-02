@@ -2732,10 +2732,115 @@ def handle_sub_callbacks(call: types.CallbackQuery) -> None:
         except: pass
 
 
+_BOARD_DONE = ("✅", "❌", "📅")
+
+
+def _short_link(url: str) -> str:
+    parts = urlsplit(url)
+    label = (parts.hostname or "").removeprefix("www.") + parts.path.rstrip("/")
+    return label if len(label) <= 45 else label[:44] + "…"
+
+
+class StatusBoard:
+    """One progress message for all the links of a message, removed once every link is done.
+
+    In a group it is ephemeral: only whoever sent the links sees it, the others only get the content.
+    """
+
+    def __init__(self, message: types.Message, *, sealed: bool = False):
+        self.chat_id = message.chat.id
+        self.private = message.chat.type == "private"
+        self.receiver = message.from_user.id if message.from_user else None
+        self.reply_to = _get_msg_id(message)
+        self.thread = _topic_of(message)
+        self.items: dict[str, list[str]] = {}
+        self.sent_id: Optional[int] = None
+        self.sealed = sealed
+        self.closed = False
+        self.lock = threading.Lock()
+
+    def set(self, url: str, state: str, label: Optional[str] = None) -> None:
+        with self.lock:
+            item = self.items.setdefault(url, [_short_link(url), state])
+            item[1] = state
+            if label:
+                item[0] = label if len(label) <= 45 else label[:44] + "…"
+            self._show()
+
+    def finish(self, url: str, state: str) -> None:
+        self.set(url, state)
+
+    def seal(self) -> None:
+        # Links are added one by one: until the last one is in, an early finish must not close the board.
+        with self.lock:
+            self.sealed = True
+            self._show()
+
+    def _text(self) -> str:
+        done = sum(1 for _, state in self.items.values() if state in _BOARD_DONE)
+        if self.closed:
+            head = "Download finiti"
+        elif len(self.items) > 1:
+            head = f"⏳ Download: {done}/{len(self.items)} pronti"
+        else:
+            head = "⏳ Download in corso"
+        lines = [head, ""] + [f"{state} {label}" if state in _BOARD_DONE else f"• {label}: {state}"
+                              for label, state in self.items.values()]
+        text = "\n".join(lines)
+        return _append_sponsor(text, limit=TEXT_LIMIT, for_chat=self.chat_id) if self.private else text[:TEXT_LIMIT]
+
+    def _target(self) -> dict:
+        data = {"chat_id": str(self.chat_id)}
+        if self.thread:
+            data["message_thread_id"] = str(self.thread)
+        return data
+
+    def _show(self) -> None:
+        if self.closed or not self.items or (not self.private and not self.receiver):
+            return
+        finished = self.sealed and all(state in _BOARD_DONE for _, state in self.items.values())
+        try:
+            if finished:
+                self.closed = True
+                failed = any(state == "❌" for _, state in self.items.values())
+                if self.sent_id is None:
+                    return
+                if failed and not self.private:
+                    # In a group failures are not reported otherwise: the sender keeps the outcome, the others see nothing.
+                    _tg_post("editEphemeralMessageText", {**self._target(), "receiver_user_id": str(self.receiver),
+                                                          "ephemeral_message_id": str(self.sent_id), "text": self._text()},
+                             timeout_s=30)
+                elif self.private:
+                    _tg_post("deleteMessage", {**self._target(), "message_id": str(self.sent_id)}, timeout_s=30)
+                else:
+                    _tg_post("deleteEphemeralMessage", {**self._target(), "receiver_user_id": str(self.receiver),
+                                                        "ephemeral_message_id": str(self.sent_id)}, timeout_s=30)
+            elif self.sent_id is None:
+                data = {**self._target(), "text": self._text()}
+                if self.reply_to and self.reply_to > 0:
+                    data["reply_parameters"] = json.dumps({"message_id": self.reply_to, "allow_sending_without_reply": True})
+                if not self.private:
+                    data["ephemeral_message_parameters"] = json.dumps({"receiver_user_id": self.receiver})
+                result = _tg_post("sendMessage", data, timeout_s=30)
+                self.sent_id = result.get("message_id") if self.private else result.get("ephemeral_message_id")
+            elif self.private:
+                _tg_post("editMessageText", {**self._target(), "message_id": str(self.sent_id), "text": self._text()},
+                         timeout_s=30)
+            else:
+                _tg_post("editEphemeralMessageText", {**self._target(), "receiver_user_id": str(self.receiver),
+                                                      "ephemeral_message_id": str(self.sent_id), "text": self._text()},
+                         timeout_s=30)
+        except Exception as e:
+            if "message is not modified" not in str(e):
+                print(f"Riepilogo download non aggiornato in {self.chat_id}: {e}")
+
+
 class DownloadTask:
     def __init__(self, message: types.Message, url: str, mode: str = "B", publish_to: str = "",
-                 from_subscription: bool = False, article_tried: bool = False):
+                 from_subscription: bool = False, article_tried: bool = False,
+                 board: Optional[StatusBoard] = None):
         self.message = message
+        self.board = board
         self.article_tried = article_tried
         self.url = url
         self.mode = mode
@@ -3013,23 +3118,25 @@ def handle_download(message: types.Message) -> None:
     if not _ensure_authorized(message):
         return
 
+    board = StatusBoard(message)
     for url in _links_for(message):
-        _route_link(message, url)
+        _route_link(message, url, board)
+    board.seal()
 
 
-def _route_link(message: types.Message, url: str) -> None:
+def _route_link(message: types.Message, url: str, board: Optional[StatusBoard] = None) -> None:
     # A shortened link hides where it leads, and whether it is a video at all.
     expanded = articles.expand(url)
     shortened, url = expanded != url, expanded
     if articles.is_navigation(url):
         return
     if _is_supported_url(url) or _url_temp_id(url) is not None:
-        _route_video(message, url)
+        _route_video(message, url, board=board)
     elif storage.get_chat_settings(DB_PATH, message.chat.id)["articles"]:
         threading.Thread(target=_send_article, args=(message, url, shortened), daemon=True).start()
     elif message.chat.type != "private":
         # Articles turned off here: the link may still be a video on a site yt-dlp handles generically.
-        _route_video(message, url)
+        _route_video(message, url, board=board)
     else:
         bot.reply_to(message, "Gli articoli sono spenti in ⚙️ Impostazioni: riaccendili per riceverli puliti.")
 
@@ -3039,15 +3146,21 @@ def _mode_for(url: str) -> str:
     return "A" if re.search(r"(?://|\.)suno\.(?:com|ai)/", url) else "B"
 
 
-def _route_video(message: types.Message, url: str, article_tried: bool = False) -> None:
+def _route_video(message: types.Message, url: str, article_tried: bool = False,
+                 board: Optional[StatusBoard] = None) -> None:
+    board = board or StatusBoard(message, sealed=True)
     # In groups everything is downloaded without asking: whoever posts a link wants it there, not in private.
     mode = _mode_for(url)
     if message.chat.type != "private":
-        download_queue.put(DownloadTask(message, url, mode, article_tried=article_tried))
+        task = DownloadTask(message, url, mode, article_tried=article_tried, board=board)
+        board.set(url, f"in coda, posizione {_queue_position(task)}")
+        download_queue.put(task)
         return
     # Already cached: send everything right away, without waiting in the queue.
     if _has_full_cache(url, message.chat.id):
-        threading.Thread(target=_process_download, args=(DownloadTask(message, url, mode),), daemon=True).start()
+        board.set(url, "invio")
+        threading.Thread(target=_process_download, args=(DownloadTask(message, url, mode, board=board),),
+                         daemon=True).start()
         return
 
     if message.from_user.id != ADMIN_USER_ID:
@@ -3056,9 +3169,8 @@ def _route_video(message: types.Message, url: str, article_tried: bool = False) 
             bot.reply_to(message, _append_sponsor("Hai raggiunto il limite di 3 download all'ora. Riprova più tardi.", limit=TEXT_LIMIT, for_chat=message.chat.id))
             return
 
-    task = DownloadTask(message, url, mode)
-    bot.reply_to(message, _append_sponsor(f"⏳ Richiesta accodata. Posizione stimata: {_queue_position(task)}...",
-                                          limit=TEXT_LIMIT, for_chat=message.chat.id))
+    task = DownloadTask(message, url, mode, board=board)
+    board.set(url, f"in coda, posizione {_queue_position(task)}")
     download_queue.put(task)
 
 @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("dl:"))
@@ -3080,12 +3192,8 @@ def handle_dl_choice(call: types.CallbackQuery) -> None:
             pass
             
         original_message = call.message.reply_to_message or call.message
-        task = DownloadTask(original_message, url, mode)
-        bot.send_message(
-            call.message.chat.id, 
-            _append_sponsor(f"⏳ Richiesta accodata. Posizione stimata: {_queue_position(task)}...", limit=TEXT_LIMIT, for_chat=call.message.chat.id),
-            reply_to_message_id=_get_msg_id(original_message)
-        )
+        task = DownloadTask(original_message, url, mode, board=StatusBoard(original_message, sealed=True))
+        task.board.set(url, f"in coda, posizione {_queue_position(task)}")
         download_queue.put(task)
     except Exception as e:
         bot.answer_callback_query(call.id, f"Errore: {e}")
@@ -3094,7 +3202,7 @@ def _process_download(task: DownloadTask) -> None:
     message = task.message
     url = task.url
     mode = task.mode
-    status = None
+    ok = False
     yt_id = None
     video_path = None
     audio_path = None
@@ -3110,12 +3218,8 @@ def _process_download(task: DownloadTask) -> None:
 
     try:
         msg_id = _get_msg_id(message)
-        if not in_group and not task.from_subscription:
-            status = bot.send_message(
-                message.chat.id,
-                _append_sponsor("⏳ Sto preparando download e invio…", limit=TEXT_LIMIT, for_chat=message.chat.id),
-                reply_to_message_id=msg_id if msg_id and msg_id > 0 else None
-            )
+        if task.board:
+            task.board.set(url, "sto scaricando")
 
         preview_opts = {"quiet": True, "noplaylist": True}
         _impersonate.on = False
@@ -3146,6 +3250,8 @@ def _process_download(task: DownloadTask) -> None:
 
         yt_id = info_preview.get("id") or str(int(time.time()))
         title = info_preview.get("title") or "Video"
+        if task.board:
+            task.board.set(url, "sto scaricando", label=title)
         # webpage_url is the clean link (watch?v=…), without the sharing parameters.
         source_url = info_preview.get("webpage_url") or url
         source_name = info_preview.get("channel") or info_preview.get("uploader") or ""
@@ -3354,11 +3460,14 @@ def _process_download(task: DownloadTask) -> None:
                         _publish_to_channel(message.chat.id, sent_ids)
                     else:
                         _propose_channel_publication(message, title, terms, sent_ids)
+        ok = True
 
     except Exception as e:
         if not task.from_subscription and not task.article_tried and _without_video(message, url, e):
+            ok = True
             return
         if task.article_tried and in_group and _no_video(url, e):
+            ok = True
             return
         if not _UPCOMING_RE.search(str(e)):
             _log_error("subscription" if task.from_subscription else "download", url, e, message.chat.type)
@@ -3402,11 +3511,8 @@ def _process_download(task: DownloadTask) -> None:
                     os.remove(os.path.join(DOWNLOAD_DIR, name))
                 except OSError:
                     pass
-        if status:
-            try:
-                bot.delete_message(message.chat.id, status.message_id)
-            except Exception:
-                pass
+        if task.board:
+            task.board.finish(url, "✅" if ok else "📅" if task.postponed else "❌")
         _topic.value = None
         if lock:
             lock.release()
