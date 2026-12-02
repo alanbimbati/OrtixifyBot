@@ -1778,7 +1778,6 @@ def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: A
     tags = {"photo": '<img src="tg://photo?id=photo">',
             "video": '<video src="tg://video?id=video"></video>',
             "audio": '<details><summary>🎵 Audio</summary><audio src="tg://audio?id=audio"></audio></details>'}
-    parts = [f"<p><b>{html.escape(title)}</b></p>"] + [tags[k] for k in kinds]
     description = description.strip()
     # On TikTok and Instagram the title is the caption itself: the same text twice would look like a mistake.
     core = " ".join(title.split()).rstrip("…").rstrip()
@@ -1788,7 +1787,10 @@ def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: A
         if len(description) > DESCRIPTION_MAX:
             description = description[:DESCRIPTION_MAX].rstrip() + "…"
         body = html.escape(description).replace("\n", "<br>")
-        parts.append(f"<details><summary>📝 Descrizione</summary><p>{body}</p></details>")
+        tags["description"] = f"<details><summary>📝 Descrizione</summary><p>{body}</p></details>"
+    # The description belongs to the picture: right under the video (or the cover), before the audio.
+    order = [k for k in ("photo", "video") if k in kinds] + ["description"] + [k for k in kinds if k == "audio"]
+    parts = [f"<p><b>{html.escape(title)}</b></p>"] + [tags[k] for k in order if k in tags]
     if source_url:
         parts.append(f"<p>{_source_html(source_url, source_name)}</p>")
     for chunk in _sponsor_tail(for_chat).split("\n\n"):

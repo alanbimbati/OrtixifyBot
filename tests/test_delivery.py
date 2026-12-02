@@ -161,3 +161,9 @@ def test_description_hidden_when_it_only_repeats_the_title(monkeypatch, title, d
     monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
     html = main._rich_bundle_html(title, "", ["video", "audio"], 5, description=description)
     assert ("📝 Descrizione" in html) is shown
+
+
+def test_description_sits_between_the_video_and_the_audio(monkeypatch):
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
+    html = main._rich_bundle_html("Intervista", "", ["video", "audio"], 5, description="Oggi parliamo di Bitcoin")
+    assert html.index("<video") < html.index("📝 Descrizione") < html.index("🎵 Audio")
