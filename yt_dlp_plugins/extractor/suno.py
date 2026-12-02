@@ -24,7 +24,8 @@ class SunoIE(InfoExtractor):
         # Since late Nov 2026 Suno answers 403 for every song's file, leaving only the scrambled stream.
         if not self._request_webpage(HEADRequest(clip["video_url"]), song_id, "Checking the song file",
                                      errnote=False, fatal=False):
-            raise ExtractorError("Suno non permette più di scaricare questa canzone: offre solo l'ascolto sul suo sito.",
+            raise ExtractorError(("Suno non permette più di scaricare questa canzone: offre solo l'ascolto sul suo sito. "
+                                  "Se è tua, la scarichi dal tuo account Suno (⋯ → Download)."),
                                  expected=True)
         formats = [{"url": clip["video_url"], "format_id": "mp4", "ext": "mp4", "vcodec": "h264", "acodec": "aac"}]
 

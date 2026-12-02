@@ -1,0 +1,114 @@
+import json
+import types as pytypes
+
+import pytest
+
+import articles
+import main
+
+
+def _message(kind="private", chat_id=5):
+    return pytypes.SimpleNamespace(chat=pytypes.SimpleNamespace(id=chat_id, type=kind),
+                                   from_user=pytypes.SimpleNamespace(id=5), message_id=9, is_topic_message=False)
+
+
+@pytest.mark.parametrize("kind", ["private", "supergroup"])
+def test_one_board_per_message_closed_after_the_last_link(monkeypatch, kind):
+    calls = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: calls.append((method, data))
+                        or {"message_id": 11, "ephemeral_message_id": 77})
+    monkeypatch.setattr(main, "_append_sponsor", lambda text, **k: text)
+    board = main.StatusBoard(_message(kind, 5 if kind == "private" else -100))
+    urls = [f"https://rumble.com/v{i}.html" for i in range(3)]
+    for u in urls:
+        board.set(u, "in coda")
+    board.finish(urls[0], "✅")  # before seal: must not close
+    board.seal()
+    board.finish(urls[1], "✅")
+    board.finish(urls[2], "✅")
+    board.set(urls[2], "late")  # after close: ignored
+
+    methods = [m for m, _ in calls]
+    assert methods[0] == "sendMessage" and methods.count("sendMessage") == 1
+    if kind == "private":
+        assert methods[-1] == "deleteMessage"
+    else:
+        assert json.loads(calls[0][1]["ephemeral_message_parameters"]) == {"receiver_user_id": 5}
+        assert methods[-1] == "deleteEphemeralMessage"
+
+
+def test_group_board_keeps_the_outcome_when_a_link_fails(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: calls.append((method, data))
+                        or {"ephemeral_message_id": 77})
+    board = main.StatusBoard(_message("supergroup", -100), sealed=True)
+    board.set("https://a.com/x", "in coda")
+    board.finish("https://a.com/x", "❌")
+    assert calls[-1][0] == "editEphemeralMessageText" and calls[-1][1]["text"].startswith("Download finiti")
+
+
+def test_blocked_chat_stops_further_sends(monkeypatch):
+    posts = []
+
+    class Resp:
+        status_code = 403
+
+        def json(self):
+            return {"ok": False, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}
+
+    monkeypatch.undo()  # the real _tg_post, with a fake HTTP layer
+    monkeypatch.setattr(main.requests, "post", lambda *a, **k: posts.append(1) or Resp())
+    monkeypatch.setattr(main, "_unreachable_chats", set())
+    for _ in range(3):
+        with pytest.raises(main.ChatUnreachable):
+            main._tg_post("sendVideo", {"chat_id": 42}, timeout_s=5)
+    assert posts == [1] and not main._plain_emoji_chats & {"42"}
+
+
+@pytest.mark.parametrize("error, url, no_video", [
+    ("ERROR: [Instagram] X: There is no video in this post", "https://www.instagram.com/p/X/", True),
+    ("ERROR: [Instagram] X: No video formats found!", "https://www.instagram.com/p/X/", True),
+    ("ERROR: [youtube] X: No video formats found!", "https://www.youtube.com/watch?v=X", False),
+    ("ERROR: [Instagram] X: Instagram sent an empty media response", "https://www.instagram.com/reel/X/", False),
+])
+def test_no_video_detection(error, url, no_video):
+    assert main._no_video(url, Exception(error)) is no_video
+
+
+@pytest.mark.parametrize("error, permanent", [
+    ("ERROR: [suno] x: Suno non permette più di scaricare questa canzone", True),
+    ("Unable to download webpage: HTTP Error 403: Forbidden", True),
+    ("ERROR: [youtube] x: Video unavailable", True),
+    ("HTTPSConnectionPool(host='rr1.googlevideo.com'): Read timed out.", False),
+])
+def test_retry_offered_only_for_transient_errors(error, permanent):
+    assert bool(main._PERMANENT_RE.search(error)) is permanent
+
+
+def test_page_with_malformed_charset_is_still_read():
+    resp = pytypes.SimpleNamespace(encoding="utf-8,.x%7bposition%3aabsolute%7d", content="perché".encode())
+    assert articles._page_text(resp) == "perché"
+
+
+def test_instagram_carousel_read_from_embed_json(monkeypatch):
+    media = {"__typename": "GraphSidecar", "owner": {"username": "orbita.post"},
+             "edge_media_to_caption": {"edges": [{"node": {"text": "Mafia e politica"}}]},
+             "edge_sidecar_to_children": {"edges": [
+                 {"node": {"is_video": False, "display_url": "https://cdn/1.jpg"}},
+                 {"node": {"is_video": True, "display_url": "https://cdn/2.jpg"}},
+                 {"node": {"is_video": False, "display_url": "https://cdn/3.jpg"}}]}}
+    context = json.dumps({"context": {"type": "GraphSidecar"}, "gql_data": {"shortcode_media": media}})
+    page = '<script>{"isSidecar":true,"contextJSON":' + json.dumps(context) + ',"x":1}</script>'
+    monkeypatch.setattr(articles, "_fetch", lambda url: pytypes.SimpleNamespace(ok=True, text=page))
+    post = articles.instagram_post("https://www.instagram.com/p/DgXWvjNF_ft/?img_index=3")
+    assert post == articles.InstagramPost("orbita.post", "Mafia e politica", ["https://cdn/1.jpg", "https://cdn/3.jpg"])
+
+
+def test_instagram_single_photo_read_from_html(monkeypatch):
+    page = ('<div><span class="UsernameText">idealistait</span>'
+            '<img class="EmbeddedMediaImage" src="https://cdn/a.jpg?x=1&amp;y=2">'
+            '<div class="Caption"><a class="CaptionUsername">idealistait</a>Best of the World<br/>2027'
+            '<div class="CaptionComments">View all</div></div></div>')
+    monkeypatch.setattr(articles, "_fetch", lambda url: pytypes.SimpleNamespace(ok=True, text=page))
+    post = articles.instagram_post("https://www.instagram.com/p/DfpBUcxAvgl/")
+    assert post == articles.InstagramPost("idealistait", "Best of the World\n2027", ["https://cdn/a.jpg?x=1&y=2"])

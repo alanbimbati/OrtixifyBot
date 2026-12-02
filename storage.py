@@ -829,6 +829,17 @@ def get_dashboard_stats(db_path: str, since: int = 0) -> dict:
         }
 
 
+def move_subscriptions(db_path: str, old_url: str, new_url: str) -> None:
+    # A user subscribed under both links keeps the canonical row (and its publish target).
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO subscriptions (user_id, channel_url, publish_to) "
+            "SELECT user_id, ?, publish_to FROM subscriptions WHERE channel_url=?",
+            (new_url, old_url),
+        )
+        conn.execute("DELETE FROM subscriptions WHERE channel_url=?", (old_url,))
+
+
 def add_subscription(db_path: str, user_id: int, channel_url: str) -> bool:
     with _connect(db_path) as conn:
         try:

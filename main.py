@@ -56,8 +56,6 @@ def _clear_downloads() -> None:
             print(f"Avanzo non rimosso {path}: {e}")
 
 
-_clear_downloads()
-
 
 class _YdlLogger:
     # An upcoming live or premiere is not an error (it is postponed), but yt-dlp would print one every retry.
@@ -122,9 +120,6 @@ def _alert_bot_check() -> None:
     except Exception as e:
         print(f"Avviso anti-bot all'admin fallito: {e}")
 
-storage.init_db(DB_PATH)
-storage.add_whitelist(DB_PATH, ADMIN_USER_ID, "admin")
-
 # Upload grossi: più tolleranza su timeout e retry.
 # Nota: il retry interno di pyTelegramBotAPI riusa lo stesso file-handle e può inviare 0 byte
 # nei tentativi successivi. Gestiamo i retry noi per gli upload.
@@ -147,9 +142,6 @@ EFFECTIVE_MAX_UPLOAD_BYTES = (
 
 TG_API_BASE = f"{API_BASE_URL}/bot{BOT_TOKEN}"
 
-print(f"Telegram API base: {API_BASE_URL}")
-print(f"Max upload bytes (requested): {MAX_UPLOAD_BYTES}")
-print(f"Max upload bytes (effective): {EFFECTIVE_MAX_UPLOAD_BYTES}")
 
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
@@ -2448,20 +2440,45 @@ def handle_sub(message: types.Message) -> None:
         _subscribe_feed(message, url if url.lower().startswith("http") else f"https://{url}")
         return
         
-    # Get channel title
     title = url
     try:
-        with _ydl({"quiet": True, "noplaylist": True, "extract_flat": True}) as ydl:
-            c_info = ydl.extract_info(url, download=False)
-            title = c_info.get("channel") or c_info.get("title") or url
-            storage.update_channel_state(DB_PATH, url, channel_title=title)
+        with _ydl({"quiet": True, "noplaylist": True, "extract_flat": True, "playlistend": 1}) as ydl:
+            c_info = ydl.extract_info(url, download=False) or {}
+        title = c_info.get("channel") or c_info.get("title") or url
+        cid = c_info.get("channel_id") or (c_info.get("id") if str(c_info.get("id", "")).startswith("UC") else None)
+        if cid:
+            # One link per channel, whatever was pasted (@handle, ?si=..., one of its videos): no duplicates.
+            url = _canonical_channel_url(cid)
+            storage.set_channel_id(DB_PATH, url, cid)
+        storage.update_channel_state(DB_PATH, url, channel_title=title)
     except Exception as e:
         print(f"Errore recupero titolo canale: {e}")
-        
+
     if storage.add_subscription(DB_PATH, message.from_user.id, url):
         bot.send_message(message.chat.id, _append_sponsor(f"Iscrizione completata per: {title}\nRiceverai notifiche per i nuovi video.", limit=TEXT_LIMIT, for_chat=message.chat.id), reply_to_message_id=_get_msg_id(message))
     else:
         bot.send_message(message.chat.id, _append_sponsor("Sei già iscritto a questo canale.", limit=TEXT_LIMIT, for_chat=message.chat.id), reply_to_message_id=_get_msg_id(message))
+
+def _canonical_channel_url(channel_id: str) -> str:
+    return f"https://www.youtube.com/channel/{channel_id}"
+
+
+def _merge_channel_links(channel_id: str, channel_urls: list[str]) -> list[str]:
+    """Moves every subscription of the channel onto its canonical link; returns the links left to poll."""
+    canonical = _canonical_channel_url(channel_id)
+    others = [u for u in channel_urls if u != canonical]
+    if not others:
+        return channel_urls
+    if canonical not in channel_urls:
+        storage.set_channel_id(DB_PATH, canonical, channel_id)
+        # The canonical link inherits a starting point, so its first poll does not re-announce anything.
+        first = others[0]
+        storage.update_channel_state(DB_PATH, canonical, storage.get_channel_state(DB_PATH, first),
+                                     channel_title=storage.get_channel_title(DB_PATH, first))
+    for url in others:
+        storage.move_subscriptions(DB_PATH, url, canonical)
+    return [canonical]
+
 
 def _is_youtube(url: str) -> bool:
     return bool(re.search(r"(?:^|//|\.)(?:youtube\.com|youtu\.be)/", url, re.IGNORECASE))
@@ -2919,10 +2936,6 @@ def queue_worker():
         finally:
             download_queue.task_done()
 
-# Avvia 2 worker per gestire la coda di download limitando i paralleli e bilanciando risorse
-for _ in range(2):
-    t = threading.Thread(target=queue_worker, daemon=True)
-    t.start()
 
 
 def _url_temp_id(url: str) -> Optional[str]:
@@ -3035,9 +3048,9 @@ _NO_VIDEO_RE = re.compile(r"No video could be found|Unsupported URL|There'?s no 
 
 def _no_video(url: str, error: Exception) -> bool:
     # Outside YouTube a broken extractor mostly means a page without video, such as a Substack text post.
-    return bool(_NO_VIDEO_RE.search(str(error))) or (
+    return bool(_NO_VIDEO_RE.search(str(error)) or (
         re.search(r"Unable to extract|No video formats found", str(error))
-        and not re.search(r"(?://|\.)(?:youtube\.com|youtu\.be)/", url))
+        and not re.search(r"(?://|\.)(?:youtube\.com|youtu\.be)/", url)))
 
 
 def _without_video(message: types.Message, url: str, error: Exception) -> bool:
@@ -3172,6 +3185,25 @@ def _route_video(message: types.Message, url: str, article_tried: bool = False,
     task = DownloadTask(message, url, mode, board=board)
     board.set(url, f"in coda, posizione {_queue_position(task)}")
     download_queue.put(task)
+
+_PERMANENT_RE = re.compile(r"Suno non permette|empty media response|HTTP Error 403|members-only|Private video|"
+                           r"Video unavailable|has been removed|no longer available|not available|does not exist", re.I)
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("retry:"))
+def handle_retry(call: types.CallbackQuery) -> None:
+    url = storage.get_url_cache(DB_PATH, int(call.data.split(":", 1)[1]))
+    original = call.message.reply_to_message
+    if not url or not original or not original.from_user:
+        bot.answer_callback_query(call.id, "Link scaduto: rimandamelo.")
+        return
+    bot.answer_callback_query(call.id, "Riprovo…")
+    try:
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+    _route_video(original, url)
+
 
 @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("dl:"))
 def handle_dl_choice(call: types.CallbackQuery) -> None:
@@ -3485,10 +3517,17 @@ def _process_download(task: DownloadTask) -> None:
             # Groups also see links that are not videos: failing there is normal, not an error to report.
             print(f"Download in {message.chat.title or message.chat.id} non riuscito: {url}: {e}")
         else:
+            markup = None
+            # A retry only helps when the failure may pass: not for a removed video or a site that refuses us.
+            if msg_id and msg_id > 0 and not _PERMANENT_RE.search(str(e)):
+                markup = types.InlineKeyboardMarkup()
+                markup.add(types.InlineKeyboardButton(
+                    "🔁 Riprova", callback_data=f"retry:{storage.save_url_cache(DB_PATH, url)}"))
             bot.send_message(
                 message.chat.id,
                 _append_sponsor(text, limit=TEXT_LIMIT, for_chat=message.chat.id),
-                reply_to_message_id=msg_id if msg_id and msg_id > 0 else None
+                reply_to_message_id=msg_id if msg_id and msg_id > 0 else None,
+                reply_markup=markup,
             )
     finally:
         for p in (video_path, audio_path, thumb_path):
@@ -3584,28 +3623,64 @@ def _channel_page_video_ids(channel_id: str) -> tuple[list[str], Optional[str]]:
     return [i for i in ids if i], info.get("channel") or info.get("uploader")
 
 
+POLL_DOWN_ALERT_S = 3600
+_poll_down_since: Optional[float] = None
+_poll_down_alerted = False
+
+
+def _track_polling_health(polled: int, failed: int, sample: str) -> None:
+    """Tells the admin once when every subscription keeps failing (DNS down for 37h in Nov went unnoticed)."""
+    global _poll_down_since, _poll_down_alerted
+    if polled and failed == polled:
+        _poll_down_since = _poll_down_since or time.time()
+        if not _poll_down_alerted and time.time() - _poll_down_since >= POLL_DOWN_ALERT_S:
+            _poll_down_alerted = True
+            _notify_admin(f"⚠️ Iscrizioni ferme da {int((time.time() - _poll_down_since) // 60)} minuti: "
+                          f"falliscono tutti i {polled} canali e feed.\nUltimo errore: {sample[:300]}")
+        return
+    if _poll_down_alerted:
+        _notify_admin("✅ Iscrizioni di nuovo funzionanti.")
+    _poll_down_since, _poll_down_alerted = None, False
+
+
+def _notify_admin(text: str) -> None:
+    try:
+        bot.send_message(ADMIN_USER_ID, text, disable_web_page_preview=True)
+    except Exception as e:
+        print(f"Avviso all'admin non inviato: {e}")
+
+
 def poll_subscriptions():
     while True:
+        polled, failed, sample = 0, 0, ""
         try:
             # One channel is often subscribed under several links (@handle, ?si=..., one of its videos).
             by_channel: dict[str, list[str]] = {}
             for channel_url in storage.get_distinct_subscribed_channels(DB_PATH):
                 try:
                     if storage.get_channel_id(DB_PATH, channel_url) == _FEED:
+                        polled += 1
                         _poll_feed(channel_url)
                         continue
                     channel_id = _channel_id_for(channel_url)
                     if channel_id:
                         by_channel.setdefault(channel_id, []).append(channel_url)
                 except Exception as e:
+                    if storage.get_channel_id(DB_PATH, channel_url) != _FEED:
+                        polled += 1
+                    failed, sample = failed + 1, str(e)
                     print(f"Errore polling canale {channel_url}: {e}")
                     _log_error("polling", channel_url, e)
             for channel_id, channel_urls in by_channel.items():
+                polled += 1
                 try:
+                    channel_urls = _merge_channel_links(channel_id, channel_urls)
                     _poll_channel(channel_id, channel_urls)
                 except Exception as e:
+                    failed, sample = failed + 1, str(e)
                     print(f"Errore polling canale {channel_urls[0]}: {e}")
                     _log_error("polling", channel_urls[0], e)
+            _track_polling_health(polled, failed, sample)
         except Exception as e:
             print(f"Errore generico polling thread: {e}")
 
@@ -3718,13 +3793,24 @@ def _migrate_publish_targets() -> None:
     storage.set_kv(DB_PATH, "publish_to_v1", "1")
 
 
-_migrate_publish_targets()
-poll_thread = threading.Thread(target=poll_subscriptions, daemon=True)
-poll_thread.start()
+def main() -> None:
+    # Everything with side effects lives here: importing this module (tests, a quick check) must not start a bot.
+    _clear_downloads()
+    storage.init_db(DB_PATH)
+    storage.add_whitelist(DB_PATH, ADMIN_USER_ID, "admin")
+    print(f"Telegram API base: {API_BASE_URL}")
+    print(f"Max upload bytes (requested): {MAX_UPLOAD_BYTES}")
+    print(f"Max upload bytes (effective): {EFFECTIVE_MAX_UPLOAD_BYTES}")
+    # Two workers: downloads run in parallel only up to what the Pi can take.
+    for _ in range(2):
+        threading.Thread(target=queue_worker, daemon=True).start()
+    _migrate_publish_targets()
+    threading.Thread(target=poll_subscriptions, daemon=True).start()
+    threading.Thread(target=watch_sponsor_deadlines, daemon=True).start()
+    print("Bot partito...")
+    _publish_commands()
+    bot.infinity_polling(skip_pending=True)
 
-sponsor_thread = threading.Thread(target=watch_sponsor_deadlines, daemon=True)
-sponsor_thread.start()
 
-print("Bot partito...")
-_publish_commands()
-bot.infinity_polling(skip_pending=True)
+if __name__ == "__main__":
+    main()

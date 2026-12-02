@@ -32,25 +32,6 @@ services:
       - ytdownloader-downloads:/downloads/ytdownloader
       - ortixify-downloads:/downloads/ortixify
 
-  # @MyYTDowbloaderbot: replaced by @OrtixifyBot, only tells its users where to go (a full copy cost ~250 MB).
-  ytdownloader-bot:
-    build: .
-    command: ["python", "redirect_bot.py"]
-    mem_limit: 160m
-    memswap_limit: 160m
-    depends_on:
-      - telegram-bot-api
-    restart: on-failure
-    environment:
-      <<: *bot-env
-      # The old bot says goodbye at these times, then exits for good at SHUTDOWN_AT.
-      NEW_BOT_DB: /data/ortixify.sqlite3
-      FAREWELL_AT: ${FAREWELL_AT:-2026-11-26T10:40:00+01:00,2026-11-29T11:00:00+01:00,2026-12-03T11:00:00+01:00}
-      SHUTDOWN_AT: ${SHUTDOWN_AT:-2026-12-03T12:00:00+01:00}
-    volumes:
-      - ytdownloader-data:/data
-      - ytdownloader-downloads:/downloads/ytdownloader
-
   # @OrtixifyBot. Same /data volume: cookies are shared, each bot keeps its own database.
   ortixify-bot:
     build: .

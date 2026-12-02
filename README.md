@@ -122,10 +122,31 @@ cookie di un account loggato (meglio un account secondario). Esportali in format
 uscire dall'account) e copiali nel volume del bot:
 
 ```bash
-docker cp cookies.txt ytdownloader-ytdownloader-bot-1:/data/cookies.txt
+docker cp cookies.txt ytdownloader-ortixify-bot-1:/data/cookies.txt
 ```
 
 Il file si rilegge a ogni download, non serve riavviare. Quando scadono il bot avvisa l'admin.
+
+Lo stesso file può contenere anche i cookie di **instagram.com** (sempre un account secondario: Instagram
+può bloccarlo): servono per i reel che senza login danno "Instagram sent an empty media response".
+
+## Deploy sul Pi
+
+```bash
+ssh dietpi@192.168.1.21 'cd ~/Bot/YTDownloader && scripts/deploy.sh'            # solo ortixify-bot
+ssh dietpi@192.168.1.21 'cd ~/Bot/YTDownloader && scripts/deploy.sh publisher'  # altri servizi
+```
+
+Lo script allinea il checkout a `origin/main` (e si ferma se non ci riesce), costruisce l'immagine,
+aspetta che il bot non stia scaricando nulla e solo allora lo riavvia. Ogni lunedì alle 04:30 il cron
+del Pi lancia `scripts/deploy.sh --fresh`, che reinstalla le dipendenze Python: così yt-dlp resta
+all'ultima versione (log in `~/Bot/ortixify-deploy.log`).
+
+## Test
+
+```bash
+scripts/test.sh   # pytest nell'immagine del bot, su un database temporaneo
+```
 
 ## Iscrizioni ai canali
 
