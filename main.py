@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import requests
 import telebot
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from telebot import apihelper, types
 
 import articles
@@ -77,10 +78,16 @@ class _YdlLogger:
             print(msg, file=sys.stderr)
 
 
+# Set by the worker for the task it is on, so the later download calls keep the browser fingerprint.
+_impersonate = threading.local()
+
+
 def _ydl(opts: dict) -> yt_dlp.YoutubeDL:
     # Read on every call: cookies expire and get replaced without restarting the bot.
     if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
         opts = {**opts, "cookiefile": COOKIES_FILE}
+    if getattr(_impersonate, "on", False):
+        opts = {**opts, "impersonate": ImpersonateTarget.from_str("chrome")}
     if "logger" not in opts:
         opts = {**opts, "logger": _YdlLogger(bool(opts.get("quiet")))}
     return yt_dlp.YoutubeDL(opts)
@@ -3111,14 +3118,20 @@ def _process_download(task: DownloadTask) -> None:
             )
 
         preview_opts = {"quiet": True, "noplaylist": True}
-        with _ydl(preview_opts) as ydl:
-            try:
+        _impersonate.on = False
+        try:
+            with _ydl(preview_opts) as ydl:
                 info_preview = ydl.extract_info(url, download=False)
-            except Exception as e:
-                if task.from_subscription and _UPCOMING_RE.search(str(e)):
-                    _postpone(task)
-                    return
+        except Exception as e:
+            if task.from_subscription and _UPCOMING_RE.search(str(e)):
+                _postpone(task)
+                return
+            # Sites behind Cloudflare and the like (Rumble) refuse Python's TLS but let a browser's through.
+            if "HTTP Error 403" not in str(e) or re.search(r"(?://|\.)(?:youtube\.com|youtu\.be)/", url):
                 raise
+            _impersonate.on = True
+            with _ydl(preview_opts) as ydl:
+                info_preview = ydl.extract_info(url, download=False)
         if not info_preview:
             # yt-dlp returns nothing at all for a post without media, such as a text-only t.me post.
             raise yt_dlp.utils.DownloadError("No video could be found in this link")
@@ -3354,6 +3367,8 @@ def _process_download(task: DownloadTask) -> None:
         text = "Errore: " + re.sub(r"^(?:ERROR: )?(?:\[[\w:]+\] [^:\s]+: )?", "", str(e))
         if "empty media response" in str(e):
             text = "Instagram non mostra questo post senza login: è privato o ha limiti di età."
+        elif re.search(r"Unable to download (?:webpage|JSON metadata): HTTP Error 403", str(e)):
+            text = "Questo sito blocca i programmi automatici come me: non riesco nemmeno ad aprire la pagina."
         if "confirm you" in str(e) and "not a bot" in str(e):
             _alert_bot_check()
             text = "YouTube sta bloccando i download dal server (verifica anti-bot). L'amministratore è avvisato: riprova più tardi."
