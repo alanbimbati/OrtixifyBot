@@ -1774,9 +1774,9 @@ DESCRIPTION_MAX = 3000
 
 def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: Any,
                       source_name: str = "", description: str = "") -> str:
-    # Video and audio stay folded: the message opens on the cover, each player one tap away.
+    # The video plays right away; the audio stays folded, one tap away.
     tags = {"photo": '<img src="tg://photo?id=photo">',
-            "video": '<details><summary>🎬 Video</summary><video src="tg://video?id=video"></video></details>',
+            "video": '<video src="tg://video?id=video"></video>',
             "audio": '<details><summary>🎵 Audio</summary><audio src="tg://audio?id=audio"></audio></details>'}
     parts = [f"<p><b>{html.escape(title)}</b></p>"] + [tags[k] for k in kinds]
     description = description.strip()
@@ -1801,6 +1801,9 @@ def _send_rich_bundle(chat_id: int, *, title: str, source_url: str, source_name:
     Each item is an InputMedia without its type: "media" is a file_id; "path", "filename" and a
     "thumbnail" path stand for a local file. None means: send them as separate messages instead.
     """
+    # The video shows its own first frame: a cover above it would only repeat it.
+    if video:
+        photo = None
     items = {k: v for k, v in (("photo", photo), ("video", video), ("audio", audio)) if v}
     if len(items) < 2:
         return None
@@ -3395,7 +3398,7 @@ def _process_download(task: DownloadTask) -> None:
         msg_audio = None
         msg_rich = None
         # Without the preview the title would only be in the file name: it goes into the caption.
-        video_label = "🎬 Video" if show["thumb"] else f"🎬 {title}"
+        video_label = f"🎬 {title}"
         audio_label = "🎵 Audio" if show["thumb"] else f"🎵 {title}"
 
         if cached and cached.get("video_file_id") and cached.get("audio_file_id"):
@@ -3407,7 +3410,7 @@ def _process_download(task: DownloadTask) -> None:
                 audio={"media": cached["audio_file_id"]} if mode in ["A", "B"] else None,
             )
             if msg_rich is None:
-                if show["thumb"] and cached.get("thumb_file_id"):
+                if show["thumb"] and cached.get("thumb_file_id") and mode == "A":
                     msg_photo = bot.send_photo(
                         message.chat.id,
                         cached["thumb_file_id"],
@@ -3486,7 +3489,7 @@ def _process_download(task: DownloadTask) -> None:
                 if audio_path and mode in ["A", "B"] else None,
             )
             if msg_rich is None:
-                if show["thumb"]:
+                if show["thumb"] and not (video_path and mode in ["V", "B"]):
                     try:
                         thumb_result = _send_thumbnail(message.chat.id, thumb_url, f"📸 {title}", yt_id, title, source_url=source_url, source_name=source_name)
                         if isinstance(thumb_result, tuple):

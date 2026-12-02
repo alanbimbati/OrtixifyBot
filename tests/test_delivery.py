@@ -130,3 +130,23 @@ def test_private_board_left_open_by_a_restart_is_corrected_at_startup(monkeypatc
     assert "rimandami il link" in calls[0][1]["text"]
     main._close_orphan_boards()
     assert len(calls) == 1
+
+
+def test_rich_message_plays_the_video_and_folds_only_the_audio(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: sent.append(json.loads(data["rich_message"])) or {"message_id": 1})
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
+    main._send_rich_bundle(5, title="T", source_url="", photo={"media": "P"}, video={"media": "V"}, audio={"media": "A"})
+    rich, = sent
+    assert [m["id"] for m in rich["media"]] == ["video", "audio"]
+    assert "<img" not in rich["html"] and "<summary>🎬" not in rich["html"]
+    assert '<video src="tg://video?id=video"></video>' in rich["html"]
+    assert "<summary>🎵 Audio</summary>" in rich["html"]
+
+
+def test_audio_only_keeps_the_cover(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: sent.append(json.loads(data["rich_message"])) or {"message_id": 1})
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
+    main._send_rich_bundle(5, title="T", source_url="", photo={"media": "P"}, audio={"media": "A"})
+    assert [m["id"] for m in sent[0]["media"]] == ["photo", "audio"]
