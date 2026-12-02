@@ -2758,6 +2758,30 @@ def _short_link(url: str) -> str:
     return label if len(label) <= 45 else label[:44] + "…"
 
 
+_OPEN_BOARDS_KEY = "open_boards"
+_open_boards_lock = threading.Lock()
+
+
+def _track_board(chat_id: int, message_id: int, is_open: bool) -> None:
+    # Kept in the database: after a crash these messages would otherwise say "in coda" forever.
+    with _open_boards_lock:
+        boards = {tuple(b) for b in json.loads(storage.get_kv(DB_PATH, _OPEN_BOARDS_KEY) or "[]")}
+        (boards.add if is_open else boards.discard)((chat_id, message_id))
+        storage.set_kv(DB_PATH, _OPEN_BOARDS_KEY, json.dumps(sorted(boards)))
+
+
+def _close_orphan_boards() -> None:
+    boards = json.loads(storage.get_kv(DB_PATH, _OPEN_BOARDS_KEY) or "[]")
+    for chat_id, message_id in boards:
+        try:
+            _tg_post("editMessageText", {"chat_id": str(chat_id), "message_id": str(message_id),
+                                         "text": "⚠️ Download interrotto da un riavvio del bot: rimandami il link, per favore."},
+                     timeout_s=30)
+        except Exception as e:
+            print(f"Riepilogo orfano {chat_id}/{message_id} non aggiornato: {e}")
+    storage.set_kv(DB_PATH, _OPEN_BOARDS_KEY, "[]")
+
+
 class StatusBoard:
     """One progress message for all the links of a message, removed once every link is done.
 
@@ -2829,6 +2853,7 @@ class StatusBoard:
                              timeout_s=30)
                 elif self.private:
                     _tg_post("deleteMessage", {**self._target(), "message_id": str(self.sent_id)}, timeout_s=30)
+                    _track_board(self.chat_id, self.sent_id, False)
                 else:
                     _tg_post("deleteEphemeralMessage", {**self._target(), "receiver_user_id": str(self.receiver),
                                                         "ephemeral_message_id": str(self.sent_id)}, timeout_s=30)
@@ -2840,6 +2865,8 @@ class StatusBoard:
                     data["ephemeral_message_parameters"] = json.dumps({"receiver_user_id": self.receiver})
                 result = _tg_post("sendMessage", data, timeout_s=30)
                 self.sent_id = result.get("message_id") if self.private else result.get("ephemeral_message_id")
+                if self.private and self.sent_id:
+                    _track_board(self.chat_id, self.sent_id, True)
             elif self.private:
                 _tg_post("editMessageText", {**self._target(), "message_id": str(self.sent_id), "text": self._text()},
                          timeout_s=30)
@@ -2923,6 +2950,20 @@ def _requeue_due_postponed() -> None:
         _postponed[:] = [(at, t) for at, t in _postponed if at > now]
     for t in due:
         download_queue.put(t)
+
+BUSY_FILE = "/tmp/ortixify-busy"
+
+
+def _report_busy() -> None:
+    # scripts/deploy.sh waits for 0 here: a restart would drop the links still queued in memory.
+    while True:
+        try:
+            with open(BUSY_FILE, "w") as f:
+                f.write(str(download_queue.unfinished_tasks))
+        except OSError as e:
+            print(f"{BUSY_FILE} non aggiornato: {e}")
+        time.sleep(3)
+
 
 def queue_worker():
     while True:
@@ -3851,6 +3892,8 @@ def main() -> None:
     _clear_downloads()
     storage.init_db(DB_PATH)
     storage.add_whitelist(DB_PATH, ADMIN_USER_ID, "admin")
+    _close_orphan_boards()
+    threading.Thread(target=_report_busy, daemon=True).start()
     print(f"Telegram API base: {API_BASE_URL}")
     print(f"Max upload bytes (requested): {MAX_UPLOAD_BYTES}")
     print(f"Max upload bytes (effective): {EFFECTIVE_MAX_UPLOAD_BYTES}")
@@ -3862,7 +3905,8 @@ def main() -> None:
     threading.Thread(target=watch_sponsor_deadlines, daemon=True).start()
     print("Bot partito...")
     _publish_commands()
-    bot.infinity_polling(skip_pending=True)
+    # Links sent while the bot restarted are still answered.
+    bot.infinity_polling(skip_pending=False)
 
 
 if __name__ == "__main__":

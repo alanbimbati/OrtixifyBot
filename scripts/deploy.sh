@@ -4,9 +4,11 @@
 set -euo pipefail
 
 wait_idle() {
-    # A restart mid-download loses it: wait (max 20 min) until the bot has no files in progress.
+    # The queue lives in memory: wait (max 20 min) until no link is queued or downloading.
     for _ in $(seq 1 120); do
-        n=$(docker compose exec -T ortixify-bot sh -c 'ls "$DOWNLOAD_DIR" | grep -v "^rich_" | wc -l' 2>/dev/null || echo 0)
+        n=$(docker compose exec -T ortixify-bot sh -c \
+            'echo $(( $(cat /tmp/ortixify-busy 2>/dev/null || echo 0) + $(ls "$DOWNLOAD_DIR" | grep -vc "^rich_") ))' \
+            2>/dev/null || echo 0)
         [ "$n" = "0" ] && return 0
         sleep 10
     done

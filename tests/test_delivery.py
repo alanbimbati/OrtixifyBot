@@ -112,3 +112,21 @@ def test_instagram_single_photo_read_from_html(monkeypatch):
     monkeypatch.setattr(articles, "_fetch", lambda url: pytypes.SimpleNamespace(ok=True, text=page))
     post = articles.instagram_post("https://www.instagram.com/p/DfpBUcxAvgl/")
     assert post == articles.InstagramPost("idealistait", "Best of the World\n2027", ["https://cdn/a.jpg?x=1&y=2"])
+
+
+def test_private_board_left_open_by_a_restart_is_corrected_at_startup(monkeypatch, fresh_db):
+    calls = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: calls.append((method, data)) or {"message_id": 11})
+    monkeypatch.setattr(main, "_append_sponsor", lambda text, **k: text)
+    done = main.StatusBoard(_message("private", 5), sealed=True)
+    done.set("https://a.com/1", "in coda")
+    done.finish("https://a.com/1", "✅")
+    assert main.storage.get_kv(fresh_db, "open_boards") == "[]"
+
+    main.StatusBoard(_message("private", 6), sealed=True).set("https://a.com/2", "in coda")  # bot dies here
+    calls.clear()
+    main._close_orphan_boards()
+    assert [(m, d["chat_id"], d["message_id"]) for m, d in calls] == [("editMessageText", "6", "11")]
+    assert "rimandami il link" in calls[0][1]["text"]
+    main._close_orphan_boards()
+    assert len(calls) == 1
