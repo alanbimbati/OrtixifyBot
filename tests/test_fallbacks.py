@@ -47,3 +47,19 @@ def test_plugin_replaces_the_tiktok_extractor():
     ydl = yt_dlp.YoutubeDL({"quiet": True})
     assert type(ydl.get_info_extractor("TikTok")).__name__ == "_TikTokFallbackIE"
     assert type(ydl.get_info_extractor("TikTokVM")).__name__ == "_TikTokVMFallbackIE"
+
+
+def test_kktiktok_used_when_fxtiktok_has_no_video():
+    ie = tiktok_fallback.TikTokIE(yt_dlp.YoutubeDL({"quiet": True}))
+    ie._download_webpage = lambda *a, **k: "<html></html>"
+    ie._request_webpage = lambda *a, **k: pytypes.SimpleNamespace(headers={"Content-Type": "video/mp4"})
+    info = tiktok_fallback._from_fxtiktok(ie, "https://tnktok.com/@i/video/42", "42")
+    assert info["formats"][0]["url"] == "https://kktiktok.com/@i/video/42"
+
+
+def test_clear_error_when_no_service_has_the_video():
+    ie = tiktok_fallback.TikTokIE(yt_dlp.YoutubeDL({"quiet": True}))
+    ie._download_webpage = lambda *a, **k: None
+    ie._request_webpage = lambda *a, **k: False
+    with pytest.raises(yt_dlp.utils.ExtractorError, match="servizi alternativi"):
+        tiktok_fallback._from_fxtiktok(ie, "https://tnktok.com/@i/video/42", "42")

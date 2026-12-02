@@ -3,6 +3,7 @@ import re
 import urllib.parse
 
 from yt_dlp.extractor.tiktok import TikTokIE, TikTokVMIE
+from yt_dlp.networking import HEADRequest
 from yt_dlp.utils import ExtractorError, int_or_none
 
 # fxTikTok answers link-preview bots with the video's meta tags, and browsers with a redirect to TikTok.
@@ -10,14 +11,15 @@ _FX_HEADERS = {"User-Agent": "TelegramBot (like TwitterBot)"}
 
 
 def _from_fxtiktok(ie, page_url, video_id):
-    page = ie._download_webpage(page_url, video_id, "Asking fxTikTok for the video", headers=_FX_HEADERS)
+    page = ie._download_webpage(page_url, video_id, "Asking fxTikTok for the video", headers=_FX_HEADERS,
+                                fatal=False) or ""
 
     def meta(name):
         return ie._html_search_meta(name, page, default=None)
 
     video = meta("og:video")
     if not video:
-        raise ExtractorError("TikTok chiede il login e nemmeno fxTikTok ha questo video", expected=True)
+        return _from_kktiktok(ie, video_id)
     canonical = meta("og:url") or page_url
     video_id = ie._search_regex(r"/video/(\d+)", canonical, "video id", default=video_id)
     # "Name (@handle)"
@@ -36,6 +38,18 @@ def _from_fxtiktok(ie, page_url, video_id):
             "http_headers": _FX_HEADERS,
         }],
     }
+
+
+def _from_kktiktok(ie, video_id):
+    # Second source: no metadata, just a redirect to the file on TikTok's CDN.
+    url = f"https://kktiktok.com/@i/video/{video_id}"
+    resp = video_id.isdigit() and ie._request_webpage(
+        HEADRequest(url), video_id, "Asking kkTikTok for the video", headers=_FX_HEADERS, errnote=False, fatal=False)
+    if not resp or not resp.headers.get("Content-Type", "").startswith("video/"):
+        raise ExtractorError("TikTok chiede il login e nemmeno i servizi alternativi hanno questo video", expected=True)
+    return {"id": video_id, "title": f"TikTok {video_id}", "webpage_url": f"https://www.tiktok.com/@i/video/{video_id}",
+            "formats": [{"url": url, "format_id": "kktiktok", "ext": "mp4", "vcodec": "h264", "acodec": "aac",
+                         "http_headers": _FX_HEADERS}]}
 
 
 class _TikTokFallbackIE(TikTokIE, plugin_name="fxtiktok"):
