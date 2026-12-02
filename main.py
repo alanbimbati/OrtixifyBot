@@ -3046,6 +3046,56 @@ _NO_VIDEO_RE = re.compile(r"No video could be found|Unsupported URL|There'?s no 
                           r"Requested format is not available|no suitable formats", re.IGNORECASE)
 
 
+# Sites that rewrite a post into a page Telegram plays inline: the last resort when the file cannot be had.
+_EMBED_HOSTS = (
+    (re.compile(r"^https?://(?:www\.)?tiktok\.com/"), "https://tnktok.com/"),
+    (re.compile(r"^https?://(vm|vt)\.tiktok\.com/"), r"https://\1.tnktok.com/"),
+    (re.compile(r"^https?://(?:www\.)?instagram\.com/(?=(?:[\w.]+/)?(?:reels?|p|tv)/)"), "https://www.oginstagram.com/"),
+)
+_PREVIEW_BOT_UA = {"User-Agent": "TelegramBot (like TwitterBot)"}
+
+
+def _embed_link(url: str) -> Optional[str]:
+    for pattern, host in _EMBED_HOSTS:
+        if pattern.search(url):
+            embed = pattern.sub(host, url, count=1)
+            break
+    else:
+        return None
+    # These services come and go: only a page that really carries a video is worth sending.
+    try:
+        resp = requests.get(embed, headers=_PREVIEW_BOT_UA, timeout=20)
+    except requests.RequestException as e:
+        print(f"Link embed {embed} non raggiungibile: {e}")
+        return None
+    if resp.ok and re.search(r"""<meta[^>]+property=["']og:video""", resp.text):
+        return embed
+    print(f"Link embed {embed} senza video (HTTP {resp.status_code})")
+    return None
+
+
+def _send_embed(message: types.Message, url: str, msg_id: Optional[int]) -> bool:
+    embed = _embed_link(url)
+    if not embed:
+        return False
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("🔗 Post originale", url=url))
+    try:
+        bot.send_message(
+            message.chat.id,
+            _append_sponsor(f"Non riesco a scaricare il file, ma qui lo guardi senza uscire da Telegram:\n{embed}",
+                            limit=TEXT_LIMIT, for_chat=message.chat.id),
+            reply_to_message_id=msg_id if msg_id and msg_id > 0 else None,
+            reply_markup=markup,
+            message_thread_id=_topic_of(message),
+            link_preview_options=types.LinkPreviewOptions(url=embed, prefer_large_media=True, show_above_text=True),
+        )
+    except Exception as e:
+        print(f"Link embed {embed} non inviato: {e}")
+        return False
+    return True
+
+
 def _no_video(url: str, error: Exception) -> bool:
     # Outside YouTube a broken extractor mostly means a page without video, such as a Substack text post.
     return bool(_NO_VIDEO_RE.search(str(error)) or (
@@ -3513,6 +3563,9 @@ def _process_download(task: DownloadTask) -> None:
         if "confirm you" in str(e) and "not a bot" in str(e):
             _alert_bot_check()
             text = "YouTube sta bloccando i download dal server (verifica anti-bot). L'amministratore è avvisato: riprova più tardi."
+        if not task.from_subscription and not _UPCOMING_RE.search(str(e)) and _send_embed(message, url, msg_id):
+            ok = True
+            return
         if in_group:
             # Groups also see links that are not videos: failing there is normal, not an error to report.
             print(f"Download in {message.chat.title or message.chat.id} non riuscito: {url}: {e}")
