@@ -1780,6 +1780,10 @@ def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: A
             "audio": '<details><summary>🎵 Audio</summary><audio src="tg://audio?id=audio"></audio></details>'}
     parts = [f"<p><b>{html.escape(title)}</b></p>"] + [tags[k] for k in kinds]
     description = description.strip()
+    # On TikTok and Instagram the title is the caption itself: the same text twice would look like a mistake.
+    core = " ".join(title.split()).rstrip("…").rstrip()
+    if core and " ".join(description.split()).startswith(core):
+        description = ""
     if description:
         if len(description) > DESCRIPTION_MAX:
             description = description[:DESCRIPTION_MAX].rstrip() + "…"

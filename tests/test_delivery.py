@@ -150,3 +150,14 @@ def test_audio_only_keeps_the_cover(monkeypatch):
     monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
     main._send_rich_bundle(5, title="T", source_url="", photo={"media": "P"}, audio={"media": "A"})
     assert [m["id"] for m in sent[0]["media"]] == ["photo", "audio"]
+
+
+@pytest.mark.parametrize("title, description, shown", [
+    ("#Meme #MemeCut #neiperte", "#Meme #MemeCut  #neiperte ", False),
+    ("Un video lungo con la didascalia tagliata…", "Un video lungo con la didascalia tagliata a metà", False),
+    ("Intervista", "Oggi parliamo di Bitcoin", True),
+])
+def test_description_hidden_when_it_only_repeats_the_title(monkeypatch, title, description, shown):
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
+    html = main._rich_bundle_html(title, "", ["video", "audio"], 5, description=description)
+    assert ("📝 Descrizione" in html) is shown
