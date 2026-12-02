@@ -167,3 +167,26 @@ def test_description_sits_between_the_video_and_the_audio(monkeypatch):
     monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
     html = main._rich_bundle_html("Intervista", "", ["video", "audio"], 5, description="Oggi parliamo di Bitcoin")
     assert html.index("<video") < html.index("📝 Descrizione") < html.index("🎵 Audio")
+
+
+@pytest.mark.parametrize("title, description, caption", [
+    ("not cherry picking but i was really hoping for ama…", "not cherry picking but i was really hoping for amazing", "not cherry picking but i was really hoping for amazing"),
+    ("Video by tlenvladlen", "Ciao a tutti", "Ciao a tutti"),
+    ("Video by tlenvladlen", "", None),
+    ("#Meme #MemeCut", "", "#Meme #MemeCut"),
+])
+def test_post_without_a_title_opens_on_the_video_with_its_caption_under_it(monkeypatch, title, description, caption):
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
+    monkeypatch.setattr(main, "_source_html", lambda url, name: "fonte")
+    html = main._rich_bundle_html(title, "https://www.tiktok.com/@a/video/1", ["video", "audio"], 5, description=description)
+    assert html.startswith("<video") and "<b>" not in html and "📝" not in html
+    if caption:
+        assert html.index("<video") < html.index(f"<p>{caption}</p>") < html.index("🎵 Audio")
+    else:
+        assert html.startswith('<video src="tg://video?id=video"></video><details><summary>🎵 Audio')
+
+
+def test_titled_video_keeps_title_above_and_folded_description(monkeypatch):
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
+    html = main._rich_bundle_html("Intervista", "", ["video", "audio"], 5, description="Oggi parliamo di Bitcoin")
+    assert html.startswith("<p><b>Intervista</b></p><video")

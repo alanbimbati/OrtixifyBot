@@ -1772,6 +1772,9 @@ def _send_thumbnail(chat_id: int, thumb_url: str, caption: str, yt_id: str, titl
 DESCRIPTION_MAX = 3000
 
 
+_UNTITLED_RE = re.compile(r"^(?:(?:Video|Post) by \S+|TikTok \d+)$")
+
+
 def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: Any,
                       source_name: str = "", description: str = "") -> str:
     # The video plays right away; the audio stays folded, one tap away.
@@ -1779,18 +1782,28 @@ def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: A
             "video": '<video src="tg://video?id=video"></video>',
             "audio": '<details><summary>🎵 Audio</summary><audio src="tg://audio?id=audio"></audio></details>'}
     description = description.strip()
-    # On TikTok and Instagram the title is the caption itself: the same text twice would look like a mistake.
     core = " ".join(title.split()).rstrip("…").rstrip()
-    if core and " ".join(description.split()).startswith(core):
-        description = ""
-    if description:
-        if len(description) > DESCRIPTION_MAX:
-            description = description[:DESCRIPTION_MAX].rstrip() + "…"
-        body = html.escape(description).replace("\n", "<br>")
-        tags["description"] = f"<details><summary>📝 Descrizione</summary><p>{body}</p></details>"
+    # TikTok and Instagram posts have no title: yt-dlp makes one from the caption, or "Video by <user>".
+    untitled = (bool(_UNTITLED_RE.match(title)) or bool(core and " ".join(description.split()).startswith(core))
+                or bool(re.search(r"(?://|\.)(?:tiktok|instagram)\.com/", source_url or "")))
+    caption = description
+    if untitled and not caption and not _UNTITLED_RE.match(title):
+        caption = title
+    if len(caption) > DESCRIPTION_MAX:
+        caption = caption[:DESCRIPTION_MAX].rstrip() + "…"
+    body = html.escape(caption).replace("\n", "<br>")
+    if untitled:
+        # Nothing to announce above the post: the video first, its caption under it as on the app.
+        parts = []
+        if body:
+            tags["description"] = f"<p>{body}</p>"
+    else:
+        parts = [f"<p><b>{html.escape(title)}</b></p>"]
+        if body:
+            tags["description"] = f"<details><summary>📝 Descrizione</summary><p>{body}</p></details>"
     # The description belongs to the picture: right under the video (or the cover), before the audio.
     order = [k for k in ("photo", "video") if k in kinds] + ["description"] + [k for k in kinds if k == "audio"]
-    parts = [f"<p><b>{html.escape(title)}</b></p>"] + [tags[k] for k in order if k in tags]
+    parts += [tags[k] for k in order if k in tags]
     if source_url:
         parts.append(f"<p>{_source_html(source_url, source_name)}</p>")
     for chunk in _sponsor_tail(for_chat).split("\n\n"):
