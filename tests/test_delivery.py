@@ -7,9 +7,10 @@ import articles
 import main
 
 
-def _message(kind="private", chat_id=5):
-    return pytypes.SimpleNamespace(chat=pytypes.SimpleNamespace(id=chat_id, type=kind),
-                                   from_user=pytypes.SimpleNamespace(id=5), message_id=9, is_topic_message=False)
+def _message(kind="private", chat_id=5, sender_id=5, is_bot=False, sender_chat=None):
+    return pytypes.SimpleNamespace(chat=pytypes.SimpleNamespace(id=chat_id, type=kind, title="G"),
+                                   from_user=pytypes.SimpleNamespace(id=sender_id, is_bot=is_bot), sender_chat=sender_chat,
+                                   message_id=9, is_topic_message=False)
 
 
 @pytest.mark.parametrize("kind", ["private", "supergroup"])
@@ -190,3 +191,75 @@ def test_titled_video_keeps_title_above_and_folded_description(monkeypatch):
     monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
     html = main._rich_bundle_html("Intervista", "", ["video", "audio"], 5, description="Oggi parliamo di Bitcoin")
     assert html.startswith("<p><b>Intervista</b></p><video")
+
+
+@pytest.mark.parametrize("sender", [dict(sender_id=1087968824, is_bot=True), dict(sender_chat=pytypes.SimpleNamespace(id=-1))])
+def test_no_ephemeral_board_for_anonymous_admins_or_channels(monkeypatch, sender):
+    board = main.StatusBoard(_message("supergroup", -100, **sender), sealed=True)
+    board.set("https://a.com/x", "in coda")  # the fixture fails the test on any Telegram call
+
+
+def test_board_gives_up_when_telegram_refuses_the_receiver(monkeypatch):
+    calls = []
+
+    def refuse(method, data, **k):
+        calls.append(method)
+        raise RuntimeError("Telegram API error 400: Bad Request: RECEIVER_ID_INVALID")
+    monkeypatch.setattr(main, "_tg_post", refuse)
+    board = main.StatusBoard(_message("supergroup", -100))
+    for i in range(3):
+        board.set(f"https://a.com/{i}", "in coda")
+    assert calls == ["sendMessage"]
+
+
+CARD = main.ArticleCard("Titolo", "https://telegra.ph/T", "https://site.it/a", "Site", "https://site.it/i.jpg",
+                        "Le prime righe.", False)
+
+
+def test_article_card_is_laid_out_like_a_video(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: sent.append((method, data)) or {"message_id": 1})
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "Consigliati")
+    main._send_article_card(5, CARD, reply_to=9)
+    (method, data), = sent
+    rich = json.loads(data["rich_message"])
+    assert method == "sendRichMessage" and json.loads(data["reply_parameters"])["message_id"] == 9
+    assert rich["media"] == [{"id": "photo", "media": {"type": "photo", "media": "https://site.it/i.jpg"}}]
+    h = rich["html"]
+    assert h.index("<b>Titolo</b>") < h.index("<img") < h.index("📝 Anteprima") < h.index("Leggi l'articolo") < h.index("Consigliati")
+    assert 'href="https://telegra.ph/T"' in h and 'href="https://site.it/a"' in h
+
+
+def test_article_card_drops_a_refused_picture_then_falls_back_to_text(monkeypatch):
+    attempts, texts = [], []
+
+    def post(method, data, **k):
+        attempts.append("media" in json.loads(data["rich_message"]))
+        raise RuntimeError("Bad Request: wrong file identifier/HTTP URL specified")
+    monkeypatch.setattr(main, "_tg_post", post)
+    monkeypatch.setattr(main.bot, "send_message", lambda chat, text, **k: texts.append(text))
+    main._send_article_card(5, CARD)
+    assert attempts == [True, False] and "telegra.ph/T" in texts[0]
+
+
+def test_saved_article_keeps_image_and_summary(fresh_db):
+    main.storage.save_article(fresh_db, "https://s/a", "https://telegra.ph/x", "T", True, site="S", image="https://i", summary="riass")
+    assert main.storage.get_article(fresh_db, "https://s/a") == ("https://telegra.ph/x", "T", True, "S", "https://i", "riass")
+
+
+def test_summary_prefers_the_site_blurb_and_cuts_at_a_sentence():
+    import articles
+    assert articles._summary("Un riassunto scritto dal sito che è abbastanza lungo da bastare da solo, davvero.", "x") \
+        .startswith("Un riassunto")
+    text = ("Prima frase dell'articolo, piuttosto lunga per riempire. " * 6) + "Seconda parte. " * 30
+    out = articles._summary("", text)
+    assert len(out) <= articles.SUMMARY_CHARS and out.endswith(".")
+
+
+def test_closed_topic_is_not_downloaded_again(monkeypatch):
+    msg = _message("supergroup", -100)
+    monkeypatch.setattr(main, "_topic_of", lambda m: 7)
+    monkeypatch.setattr(main, "_closed_topics", {(-100, 7): main.time.time()})
+    monkeypatch.setattr(main.storage, "get_chat_settings", lambda db, chat: {"thumb": True, "articles": True})
+    task = main.DownloadTask(msg, "https://www.youtube.com/watch?v=x")
+    main._process_download(task)  # returns before any yt-dlp or Telegram call

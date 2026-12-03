@@ -8,7 +8,7 @@ import mimetypes
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 from urllib.parse import urlsplit
 import itertools
 import queue
@@ -2813,7 +2813,10 @@ class StatusBoard:
     def __init__(self, message: types.Message, *, sealed: bool = False):
         self.chat_id = message.chat.id
         self.private = message.chat.type == "private"
-        self.receiver = message.from_user.id if message.from_user else None
+        sender = message.from_user
+        # An anonymous admin or a linked channel posts as one of Telegram's bots: nobody can receive an ephemeral for it.
+        real_person = sender and not sender.is_bot and not getattr(message, "sender_chat", None)
+        self.receiver = sender.id if real_person else None
         self.reply_to = _get_msg_id(message)
         self.thread = _topic_of(message)
         self.items: dict[str, list[str]] = {}
@@ -2897,7 +2900,9 @@ class StatusBoard:
                                                       "ephemeral_message_id": str(self.sent_id), "text": self._text()},
                          timeout_s=30)
         except Exception as e:
-            if "message is not modified" not in str(e):
+            if re.search(r"RECEIVER_ID_INVALID|TOPIC_CLOSED|message to edit not found", str(e)):
+                self.closed = True  # it cannot be shown at all: stop trying at every link
+            elif "message is not modified" not in str(e):
                 print(f"Riepilogo download non aggiornato in {self.chat_id}: {e}")
 
 
@@ -3184,35 +3189,81 @@ def _without_video(message: types.Message, url: str, error: Exception) -> bool:
     return False
 
 
-def _article_page(url: str) -> Optional[tuple[str, bool]]:
-    """The message for an article (its Telegraph page and source) and whether it is about bitcoin; None if not one."""
+class ArticleCard(NamedTuple):
+    title: str
+    telegraph_url: str
+    source: str
+    site: str
+    image: str
+    summary: str
+    is_bitcoin: bool
+
+
+def _article_card(url: str) -> Optional[ArticleCard]:
+    """The article behind a link, turned into a Telegraph page once and then reused; None if it is not one."""
     source = articles.clean_url(url)
     known = storage.get_article(DB_PATH, source)
     if known:
-        telegraph_url, title, is_bitcoin = known
-    else:
-        article = articles.fetch_article(url)
-        if not article:
-            return None
-        telegraph_url = articles.create_page(_telegraph_token(), article, source)
-        title = article.title
-        is_bitcoin = bool(_BITCOIN_RE.search(f"{article.title}\n{article.text}"))
-        storage.save_article(DB_PATH, source, telegraph_url, title, is_bitcoin)
-    text = (
-        f'<a href="{html.escape(telegraph_url)}">{html.escape(title, quote=False)}</a>\n\n'
-        f'via <a href="{html.escape(source)}">{html.escape(articles.site_of(source))}</a>'
-    )
-    return text, bool(is_bitcoin)
+        return ArticleCard(known.title, known.telegraph_url, source, known.site or articles.site_of(source),
+                           known.image, known.summary, known.is_bitcoin)
+    article = articles.fetch_article(url)
+    if not article:
+        return None
+    telegraph_url = articles.create_page(_telegraph_token(), article, source)
+    is_bitcoin = bool(_BITCOIN_RE.search(f"{article.title}\n{article.text}"))
+    storage.save_article(DB_PATH, source, telegraph_url, article.title, is_bitcoin,
+                         site=article.site, image=article.image, summary=article.summary)
+    return ArticleCard(article.title, telegraph_url, source, article.site, article.image, article.summary, is_bitcoin)
+
+
+def _article_links_html(card: ArticleCard) -> str:
+    return (f'📖 <a href="{html.escape(card.telegraph_url)}">Leggi l\'articolo</a> · '
+            f'via <a href="{html.escape(card.source)}">{html.escape(card.site, quote=False)}</a>')
+
+
+def _article_rich_html(card: ArticleCard, for_chat: Any, with_image: bool) -> str:
+    # Laid out like a video: title, picture, the text folded under it, then where it comes from.
+    parts = [f"<p><b>{html.escape(card.title, quote=False)}</b></p>"]
+    if with_image:
+        parts.append('<img src="tg://photo?id=photo">')
+    if card.summary:
+        body = html.escape(card.summary, quote=False).replace("\n", "<br>")
+        parts.append(f"<details><summary>📝 Anteprima</summary><p>{body}</p></details>")
+    parts.append(f"<p>{_article_links_html(card)}</p>")
+    for chunk in _sponsor_tail(for_chat).split("\n\n"):
+        if chunk:
+            parts.append("<p>" + html.escape(chunk).replace("\n", "<br>") + "</p>")
+    return "".join(parts)
+
+
+def _send_article_card(chat_id: Any, card: ArticleCard, reply_to: Optional[int] = None) -> None:
+    target = {"chat_id": str(chat_id)}
+    if reply_to and reply_to > 0:
+        target["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
+    # Telegram fetches the picture itself and some sites refuse it: then the card goes without it.
+    for with_image in ([True, False] if card.image else [False]):
+        rich = {"html": _article_rich_html(card, chat_id, with_image)}
+        if with_image:
+            rich["media"] = [{"id": "photo", "media": {"type": "photo", "media": card.image}}]
+        try:
+            _tg_post("sendRichMessage", {**target, "rich_message": json.dumps(rich)}, timeout_s=60)
+            return
+        except ChatUnreachable:
+            raise
+        except Exception as e:
+            print(f"Scheda articolo {'con' if with_image else 'senza'} immagine non inviata a {chat_id}: {e}")
+    text = (f'<a href="{html.escape(card.telegraph_url)}">{html.escape(card.title, quote=False)}</a>\n\n'
+            f'via <a href="{html.escape(card.source)}">{html.escape(card.site, quote=False)}</a>')
+    bot.send_message(chat_id, _with_sponsor_html(text, chat_id), parse_mode="HTML",
+                     reply_to_message_id=reply_to if reply_to and reply_to > 0 else None)
 
 
 def _send_article(message: types.Message, url: str, shortened: bool = False, video_tried: bool = False) -> None:
     in_group = message.chat.type != "private"
     source = articles.clean_url(url)
     try:
-        page = _article_page(url)
-        if page:
-            text, is_bitcoin = page
-        else:
+        card = _article_card(url)
+        if not card:
                 # Not an article (a shop, a profile…): still worth handing back without its trackers.
                 cleaned = shortened or articles.has_trackers(url)
                 if cleaned:
@@ -3223,12 +3274,10 @@ def _send_article(message: types.Message, url: str, shortened: bool = False, vid
                 elif not cleaned and not in_group:
                     bot.reply_to(message, "Da questo link non riesco a ricavare né un articolo né un video.")
                 return
-        msg_id = _get_msg_id(message)
-        bot.send_message(message.chat.id, _with_sponsor_html(text, message.chat.id), parse_mode="HTML",
-                         reply_to_message_id=msg_id if msg_id and msg_id > 0 else None)
+        _send_article_card(message.chat.id, card, _get_msg_id(message))
         # Bitcoin articles always reach the hub as well, once each, unless they were posted there.
-        if is_bitcoin and BITCOIN_HUB and not _is_hub(message.chat) and storage.claim_article_for_hub(DB_PATH, source):
-            bot.send_message(BITCOIN_HUB, _with_sponsor_html(text, BITCOIN_HUB), parse_mode="HTML")
+        if card.is_bitcoin and BITCOIN_HUB and not _is_hub(message.chat) and storage.claim_article_for_hub(DB_PATH, source):
+            _send_article_card(BITCOIN_HUB, card)
     except Exception as e:
         print(f"Articolo non convertito ({url}): {e}")
         _log_error("article", url, e, message.chat.type)
@@ -3343,6 +3392,14 @@ def handle_dl_choice(call: types.CallbackQuery) -> None:
     except Exception as e:
         bot.answer_callback_query(call.id, f"Errore: {e}")
 
+CLOSED_TOPIC_TTL_S = 6 * 3600
+_closed_topics: dict[tuple[int, Optional[int]], float] = {}
+
+
+def _topic_closed(chat_id: int, topic: Optional[int]) -> bool:
+    return time.time() - _closed_topics.get((chat_id, topic), 0) < CLOSED_TOPIC_TTL_S
+
+
 def _process_download(task: DownloadTask) -> None:
     message = task.message
     url = task.url
@@ -3363,6 +3420,10 @@ def _process_download(task: DownloadTask) -> None:
 
     try:
         msg_id = _get_msg_id(message)
+        if in_group and _topic_closed(message.chat.id, topic):
+            # The admins closed this topic: nothing can be posted there, so nothing is worth downloading.
+            ok = True
+            return
         if task.board:
             task.board.set(url, "sto scaricando")
 
@@ -3608,6 +3669,11 @@ def _process_download(task: DownloadTask) -> None:
         ok = True
 
     except Exception as e:
+        if "TOPIC_CLOSED" in str(e):
+            _closed_topics[(message.chat.id, topic)] = time.time()
+            print(f"Topic {topic} chiuso in {message.chat.title or message.chat.id}: per {CLOSED_TOPIC_TTL_S // 3600} ore non scarico per lì")
+            ok = True
+            return
         if not task.from_subscription and not task.article_tried and _without_video(message, url, e):
             ok = True
             return
@@ -3883,19 +3949,22 @@ def _poll_feed(feed_url: str) -> None:
 
 def _deliver_feed_entry(feed_url: str, entry: "articles.FeedEntry", site: str) -> None:
     try:
-        page = _article_page(entry.link)
+        card = _article_card(entry.link)
     except Exception as e:
         print(f"Articolo del feed non convertito ({entry.link}): {e}")
         _log_error("feed", entry.link, e)
-        page = None
-    text = page[0] if page else (f'<a href="{html.escape(entry.link)}">{html.escape(entry.title or entry.link, quote=False)}</a>'
-                                 f"\n\nvia {html.escape(site, quote=False)}")
+        card = None
+    text = (f'<a href="{html.escape(entry.link)}">{html.escape(entry.title or entry.link, quote=False)}</a>'
+            f"\n\nvia {html.escape(site, quote=False)}")
     targets = []
     for user_id, publish_to in _subscribers([feed_url]):
         targets.append(publish_to or user_id)
     for chat in dict.fromkeys(targets):
         try:
-            bot.send_message(chat, _with_sponsor_html(text, chat), parse_mode="HTML")
+            if card:
+                _send_article_card(chat, card)
+            else:
+                bot.send_message(chat, _with_sponsor_html(text, chat), parse_mode="HTML")
         except Exception as e:
             print(f"Articolo del feed non inviato a {chat}: {e}")
             _log_error("feed", entry.link, e)

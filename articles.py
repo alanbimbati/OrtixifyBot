@@ -54,6 +54,21 @@ class Article(NamedTuple):
     site: str
     text: str
     nodes: list
+    image: str = ""
+    summary: str = ""
+
+
+SUMMARY_CHARS = 500
+
+
+def _summary(description: str, text: str) -> str:
+    # The site's own blurb when it has one, else the opening of the text, cut at a sentence or a word.
+    source = description if len(description) >= 80 else " ".join(text.split())
+    if len(source) <= SUMMARY_CHARS:
+        return source
+    cut = source[:SUMMARY_CHARS]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    return cut[: end + 1] if end > SUMMARY_CHARS // 2 else cut.rsplit(" ", 1)[0] + "…"
 
 
 def clean_url(url: str) -> str:
@@ -354,10 +369,13 @@ def fetch_article(url: str) -> Optional[Article]:
             title = title[: -len(sep + declared)]
     nodes = _nodes(body, url)
     # Readability often leaves out the lead image, which sits outside the article body.
-    image = meta("og:image")
+    image = urljoin(url, meta("og:image")) if meta("og:image") else ""
     if image and not body.xpath(".//img"):
-        nodes.insert(0, {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": urljoin(url, image)}}]})
-    return Article(title.strip(), site.strip(), text, _fit(nodes, clean_url(url)))
+        nodes.insert(0, {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": image}}]})
+    if not image.startswith("http"):
+        image = ""
+    return Article(title.strip(), site.strip(), text, _fit(nodes, clean_url(url)), image,
+                   _summary(meta("og:description") or meta("description"), text))
 
 
 def create_account(short_name: str) -> str:

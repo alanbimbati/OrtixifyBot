@@ -1,7 +1,7 @@
 import os
 import sqlite3
 import time
-from typing import Optional, TypedDict
+from typing import NamedTuple, Optional, TypedDict
 
 
 # Raising it drops cache entries made by older versions (4: videos in full quality, no longer 360p).
@@ -245,6 +245,13 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE cache ADD COLUMN fmt_v INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass # already exists
+
+        # The article card shows the lead image and the opening lines, like a video's cover and description.
+        for col in ("site", "image", "summary"):
+            try:
+                conn.execute(f"ALTER TABLE articles ADD COLUMN {col} TEXT")
+            except sqlite3.OperationalError:
+                pass # already exists
 
         for col, decl in (
             ("owner_username", "TEXT"),
@@ -612,20 +619,32 @@ def set_kv(db_path: str, key: str, value: str) -> None:
         )
 
 
-def get_article(db_path: str, url: str) -> Optional[tuple[str, str, bool]]:
+class SavedArticle(NamedTuple):
+    telegraph_url: str
+    title: str
+    is_bitcoin: bool
+    site: str
+    image: str
+    summary: str
+
+
+def get_article(db_path: str, url: str) -> Optional[SavedArticle]:
     with _connect(db_path) as conn:
-        row = conn.execute("SELECT telegraph_url, title, is_bitcoin FROM articles WHERE url=?", (url,)).fetchone()
-    return (row[0], row[1], bool(row[2])) if row else None
+        row = conn.execute("SELECT telegraph_url, title, is_bitcoin, site, image, summary FROM articles WHERE url=?",
+                           (url,)).fetchone()
+    return SavedArticle(row[0], row[1], bool(row[2]), row[3] or "", row[4] or "", row[5] or "") if row else None
 
 
-def save_article(db_path: str, url: str, telegraph_url: str, title: str, is_bitcoin: bool) -> None:
+def save_article(db_path: str, url: str, telegraph_url: str, title: str, is_bitcoin: bool, *,
+                 site: str = "", image: str = "", summary: str = "") -> None:
     with _connect(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO articles (url, telegraph_url, title, is_bitcoin, created_at) VALUES (?, ?, ?, ?, ?)
+            INSERT INTO articles (url, telegraph_url, title, is_bitcoin, created_at, site, image, summary)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(url) DO NOTHING
             """,
-            (url, telegraph_url, title, int(is_bitcoin), int(time.time())),
+            (url, telegraph_url, title, int(is_bitcoin), int(time.time()), site, image, summary),
         )
 
 
