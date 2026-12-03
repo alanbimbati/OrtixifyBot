@@ -216,30 +216,16 @@ CARD = main.ArticleCard("Titolo", "https://telegra.ph/T", "https://site.it/a", "
                         "Le prime righe.", False)
 
 
-def test_article_card_is_laid_out_like_a_video(monkeypatch):
+def test_article_opens_telegraph_with_a_large_picture_above(monkeypatch):
     sent = []
-    monkeypatch.setattr(main, "_tg_post", lambda method, data, **k: sent.append((method, data)) or {"message_id": 1})
-    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "Consigliati")
+    monkeypatch.setattr(main.bot, "send_message", lambda chat, text, **k: sent.append((chat, text, k)))
+    monkeypatch.setattr(main, "_sponsor_tail", lambda chat: "")
     main._send_article_card(5, CARD, reply_to=9)
-    (method, data), = sent
-    rich = json.loads(data["rich_message"])
-    assert method == "sendRichMessage" and json.loads(data["reply_parameters"])["message_id"] == 9
-    assert rich["media"] == [{"id": "photo", "media": {"type": "photo", "media": "https://site.it/i.jpg"}}]
-    h = rich["html"]
-    assert h.index("<b>Titolo</b>") < h.index("<img") < h.index("📝 Anteprima") < h.index("Leggi l'articolo") < h.index("Consigliati")
-    assert 'href="https://telegra.ph/T"' in h and 'href="https://site.it/a"' in h
-
-
-def test_article_card_drops_a_refused_picture_then_falls_back_to_text(monkeypatch):
-    attempts, texts = [], []
-
-    def post(method, data, **k):
-        attempts.append("media" in json.loads(data["rich_message"]))
-        raise RuntimeError("Bad Request: wrong file identifier/HTTP URL specified")
-    monkeypatch.setattr(main, "_tg_post", post)
-    monkeypatch.setattr(main.bot, "send_message", lambda chat, text, **k: texts.append(text))
-    main._send_article_card(5, CARD)
-    assert attempts == [True, False] and "telegra.ph/T" in texts[0]
+    (chat, text, k), = sent
+    assert text.startswith('<a href="https://telegra.ph/T">Titolo</a>') and 'href="https://site.it/a"' in text
+    p = k["link_preview_options"]
+    assert (p.url, p.prefer_large_media, p.show_above_text) == ("https://telegra.ph/T", True, True)
+    assert k["reply_to_message_id"] == 9
 
 
 def test_saved_article_keeps_image_and_summary(fresh_db):

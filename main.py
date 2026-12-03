@@ -3216,46 +3216,14 @@ def _article_card(url: str) -> Optional[ArticleCard]:
     return ArticleCard(article.title, telegraph_url, source, article.site, article.image, article.summary, is_bitcoin)
 
 
-def _article_links_html(card: ArticleCard) -> str:
-    return (f'📖 <a href="{html.escape(card.telegraph_url)}">Leggi l\'articolo</a> · '
-            f'via <a href="{html.escape(card.source)}">{html.escape(card.site, quote=False)}</a>')
-
-
-def _article_rich_html(card: ArticleCard, for_chat: Any, with_image: bool) -> str:
-    # Laid out like a video: title, picture, the text folded under it, then where it comes from.
-    parts = [f"<p><b>{html.escape(card.title, quote=False)}</b></p>"]
-    if with_image:
-        parts.append('<img src="tg://photo?id=photo">')
-    if card.summary:
-        body = html.escape(card.summary, quote=False).replace("\n", "<br>")
-        parts.append(f"<details><summary>📝 Anteprima</summary><p>{body}</p></details>")
-    parts.append(f"<p>{_article_links_html(card)}</p>")
-    for chunk in _sponsor_tail(for_chat).split("\n\n"):
-        if chunk:
-            parts.append("<p>" + html.escape(chunk).replace("\n", "<br>") + "</p>")
-    return "".join(parts)
-
-
 def _send_article_card(chat_id: Any, card: ArticleCard, reply_to: Optional[int] = None) -> None:
-    target = {"chat_id": str(chat_id)}
-    if reply_to and reply_to > 0:
-        target["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
-    # Telegram fetches the picture itself and some sites refuse it: then the card goes without it.
-    for with_image in ([True, False] if card.image else [False]):
-        rich = {"html": _article_rich_html(card, chat_id, with_image)}
-        if with_image:
-            rich["media"] = [{"id": "photo", "media": {"type": "photo", "media": card.image}}]
-        try:
-            _tg_post("sendRichMessage", {**target, "rich_message": json.dumps(rich)}, timeout_s=60)
-            return
-        except ChatUnreachable:
-            raise
-        except Exception as e:
-            print(f"Scheda articolo {'con' if with_image else 'senza'} immagine non inviata a {chat_id}: {e}")
     text = (f'<a href="{html.escape(card.telegraph_url)}">{html.escape(card.title, quote=False)}</a>\n\n'
             f'via <a href="{html.escape(card.source)}">{html.escape(card.site, quote=False)}</a>')
+    # The Telegraph preview opens the article in Instant View: shown large and above, its picture leads the message.
     bot.send_message(chat_id, _with_sponsor_html(text, chat_id), parse_mode="HTML",
-                     reply_to_message_id=reply_to if reply_to and reply_to > 0 else None)
+                     reply_to_message_id=reply_to if reply_to and reply_to > 0 else None,
+                     link_preview_options=types.LinkPreviewOptions(url=card.telegraph_url, prefer_large_media=True,
+                                                                   show_above_text=True))
 
 
 def _send_article(message: types.Message, url: str, shortened: bool = False, video_tried: bool = False) -> None:
