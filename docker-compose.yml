@@ -50,6 +50,10 @@ services:
       MOVED_TO: ""
       HANDOFF_DB: ""
       DOWNLOAD_DIR: /downloads/ortixify
+      # Helper devices on the LAN (worker.py) connect here; empty token = no helpers.
+      WORKER_TOKEN: ${WORKER_TOKEN:-}
+    ports:
+      - "${WORKER_PORT:-8766}:8766"
     volumes:
       - ytdownloader-data:/data
       - ortixify-downloads:/downloads/ortixify

@@ -22,6 +22,7 @@ from yt_dlp.networking.impersonate import ImpersonateTarget
 from telebot import apihelper, types
 
 import articles
+import remote
 import storage
 from config import (
     AD_FREE_PAYEE,
@@ -44,6 +45,14 @@ DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 # Set when the local Bot API server mounts DOWNLOAD_DIR at the same path: files are then handed over by path.
 LOCAL_FILES = os.getenv("LOCAL_FILES") == "1"
+# Shared with the helper devices (worker.py): empty = the Pi downloads everything itself.
+WORKER_TOKEN = os.getenv("WORKER_TOKEN", "").strip()
+WORKER_PORT = int(os.getenv("WORKER_PORT", "8766"))
+LOCAL_DOWNLOADS = 2
+# Links handled at once: the Pi's own slots plus as many helpers as can join.
+DOWNLOAD_THREADS = LOCAL_DOWNLOADS + (int(os.getenv("MAX_WORKERS", "6")) if WORKER_TOKEN else 0)
+_local_slots = threading.BoundedSemaphore(LOCAL_DOWNLOADS)
+coordinator: Optional[remote.Coordinator] = None
 
 
 def _clear_downloads() -> None:
@@ -2324,6 +2333,20 @@ def _utf16_slice(text: str, start: int, end: Optional[int] = None) -> str:
     return raw[start * 2:None if end is None else end * 2].decode("utf-16-le")
 
 
+@bot.message_handler(commands=["aiutanti"])
+def handle_workers(message: types.Message) -> None:
+    if message.from_user.id != ADMIN_USER_ID:
+        return
+    if not coordinator:
+        bot.reply_to(message, "Aiutanti spenti: manca WORKER_TOKEN nel .env del Pi.")
+        return
+    lines = [f"🟢 {n}: libero" for n in coordinator.idle_workers()]
+    lines += [f"⏬ {n}: {u}" for n, u in coordinator.busy_workers().items()]
+    done = ", ".join(f"{n} {c}" for n, c in coordinator.done_by.items()) or "nessuno"
+    bot.reply_to(message, "\n".join(lines or ["Nessun aiutante collegato."]) + f"\n\nFatti dall'avvio: {done}",
+                 disable_web_page_preview=True)
+
+
 @bot.message_handler(commands=["emoji"])
 def handle_emoji(message: types.Message) -> None:
     if message.from_user.id != ADMIN_USER_ID:
@@ -3553,10 +3576,20 @@ def _process_download(task: DownloadTask) -> None:
         else:
             video_path = None
             audio_path = None
-            if mode in ["V", "B"]:
-                video_path, info = _download_video(url, yt_id, dub_lang)
-            if mode in ["A", "B"]:
-                audio_path = _download_audio(url, yt_id, info if 'info' in locals() else info_preview, dub_lang)
+            job = coordinator.run({"url": url, "yt_id": yt_id, "mode": mode, "dub_lang": dub_lang,
+                                   "impersonate": bool(getattr(_impersonate, "on", False)),
+                                   "max_bytes": EFFECTIVE_MAX_UPLOAD_BYTES}) if coordinator else None
+            if job:
+                video_path, audio_path = job.files.get("video"), job.files.get("audio")
+                info = {**info_preview, **(job.info or {})}
+                if task.board:
+                    task.board.set(url, f"scaricato da {job.worker}", label=title)
+            else:
+                with _local_slots:
+                    if mode in ["V", "B"]:
+                        video_path, info = _download_video(url, yt_id, dub_lang)
+                    if mode in ["A", "B"]:
+                        audio_path = _download_audio(url, yt_id, info if 'info' in locals() else info_preview, dub_lang)
                 
             meta = info if 'info' in locals() else info_preview
             thumb_url = _reachable_thumbnail(meta, yt_id)
@@ -4003,8 +4036,13 @@ def main() -> None:
     print(f"Telegram API base: {API_BASE_URL}")
     print(f"Max upload bytes (requested): {MAX_UPLOAD_BYTES}")
     print(f"Max upload bytes (effective): {EFFECTIVE_MAX_UPLOAD_BYTES}")
-    # Two workers: downloads run in parallel only up to what the Pi can take.
-    for _ in range(2):
+    global coordinator
+    if WORKER_TOKEN:
+        coordinator = remote.Coordinator(WORKER_TOKEN, DOWNLOAD_DIR, COOKIES_FILE)
+        coordinator.serve(WORKER_PORT)
+        print(f"Aiutanti: in ascolto sulla porta {WORKER_PORT}")
+    # Only LOCAL_DOWNLOADS of these download on the Pi: the others wait for a helper or a free local slot.
+    for _ in range(DOWNLOAD_THREADS):
         threading.Thread(target=queue_worker, daemon=True).start()
     _migrate_publish_targets()
     threading.Thread(target=poll_subscriptions, daemon=True).start()

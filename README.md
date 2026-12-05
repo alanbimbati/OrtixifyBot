@@ -130,6 +130,20 @@ Il file si rilegge a ogni download, non serve riavviare. Quando scadono il bot a
 Lo stesso file può contenere anche i cookie di **instagram.com** (sempre un account secondario: Instagram
 può bloccarlo): servono per i reel che senza login danno "Instagram sent an empty media response".
 
+## Aiutanti: altri dispositivi che scaricano per il Pi
+
+Con `WORKER_TOKEN` nel `.env` del Pi il bot apre la porta 8766 sulla rete di casa: un PC (o altro
+dispositivo) con `worker.py` prende i download dalla coda, scarica e converte (ffmpeg, mp3) con la sua
+CPU e RAM e rimanda i file al Pi, che li invia su Telegram. Il Pi ne fa 2 alla volta da solo, più uno
+per ogni aiutante libero; se un aiutante si spegne a metà, il Pi rifà quel download da sé.
+
+- Su un PC con Docker: `WORKER_TOKEN=... scripts/worker.sh [http://192.168.1.21:8766] [nome]`
+- Senza Docker (es. Termux su Android, non ancora provato): Python 3.11, ffmpeg e `pip install -r requirements.txt`,
+  poi `ORTIXIFY_URL=http://192.168.1.21:8766 WORKER_TOKEN=... WORKER_NAME=tablet python worker.py`
+- `/aiutanti` (solo admin) mostra chi è collegato, cosa sta scaricando e quanti download ha fatto.
+
+Gli aiutanti usano la stessa linea di casa: aggiungono CPU e RAM, non banda né un IP diverso.
+
 ## Deploy sul Pi
 
 ```bash
