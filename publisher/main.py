@@ -240,8 +240,14 @@ def refresh_telegram_buttons(only: str = "", apply: bool = True) -> list[tuple[s
             button_url = telegram.with_youtube(body, youtube_url)[1]
             nostr_url = _nostr_url(done, button_url)
             if nostr_url and (not only or nostr_url == only):
-                if apply:
-                    telegram.set_buttons(message, button_url, nostr_url)
+                try:
+                    if apply:
+                        telegram.set_buttons(message, button_url, nostr_url)
+                except RuntimeError as e:
+                    # A post deleted from the channel by hand (then usually posted again) has nothing left to edit.
+                    if "message to edit not found" not in str(e):
+                        raise
+                    nostr_url = "post cancellato dal canale"
                 touched.append((entry, message, nostr_url))
     return touched
 
