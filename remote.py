@@ -1,4 +1,4 @@
-"""Other devices on the LAN (worker.py) download and convert for the bot; the Pi keeps queue and sending."""
+"""Other devices on the LAN (worker.py) download, convert and send for the bot; the Pi keeps queue and message."""
 import hmac
 import json
 import os
@@ -12,9 +12,11 @@ from typing import Optional
 CLAIM_WAIT_S = 25
 # A job nobody takes within this goes back to the Pi.
 OFFER_WAIT_S = 3
-# A worker that stops beating is gone (switched off, out of Wi-Fi): the Pi downloads it itself.
+# A worker that stops beating is gone (switched off, out of Wi-Fi): the Pi does the job itself.
 SILENT_S = 90
-_PATH_RE = re.compile(r"^/jobs/(\w+)/(alive|done|fail|file/(video|audio))$")
+# How long a worker waits for the Pi to say what to do with the downloaded files.
+ORDER_WAIT_S = 300
+_PATH_RE = re.compile(r"^/jobs/(\w+)/(alive|downloaded|sent|done|fail|file/(video|audio))$")
 
 
 class Job:
@@ -23,15 +25,49 @@ class Job:
         self.spec = spec
         self.worker: Optional[str] = None
         self.beat = time.time()
+        self.downloaded = threading.Event()
+        self.ordered = threading.Event()
+        self.sent = threading.Event()
         self.finished = threading.Event()
-        self.files: dict[str, str] = {}
+        self.order: dict = {}
         self.info: Optional[dict] = None
+        self.sizes: dict[str, int] = {}
+        self.exts: dict[str, str] = {}
+        self.result: Optional[dict] = None
+        self.files: dict[str, str] = {}
         self.error: Optional[str] = None
+
+    def _wait(self, event: threading.Event, timeout_s: float = 3 * 3600) -> bool:
+        started = time.time()
+        while not event.wait(min(10, SILENT_S)):
+            if self.error or time.time() - self.beat > SILENT_S or time.time() - started > timeout_s:
+                self.error = self.error or f"worker {self.worker} silent"
+                return False
+        return not self.error
+
+    def wait_downloaded(self) -> bool:
+        return self._wait(self.downloaded)
+
+    def send(self, data: dict, files: dict) -> Optional[dict]:
+        """Has the worker upload its files and send `data`; None if it could not (then fetch() the files)."""
+        self.order = {"send": {"data": data, "files": files}}
+        self.ordered.set()
+        if not self._wait(self.sent):
+            return None
+        return self.result
+
+    def fetch(self) -> dict[str, str]:
+        """The files on the Pi, for the Pi to send them: empty if the worker could not hand them over."""
+        if not self.ordered.is_set():
+            self.order = {"upload": True}
+            self.ordered.set()
+        return self.files if self._wait(self.finished) else {}
 
 
 class Coordinator:
-    def __init__(self, token: str, download_dir: str, cookies_file: str = ""):
+    def __init__(self, token: str, download_dir: str, cookies_file: str = "", bot_token: str = ""):
         self.token = token
+        self.bot_token = bot_token
         self.download_dir = download_dir
         self.cookies_file = cookies_file
         self._cond = threading.Condition()
@@ -48,8 +84,8 @@ class Coordinator:
         with self._cond:
             return {j.worker: j.spec.get("url", "") for j in self._jobs.values() if j.worker}
 
-    def run(self, spec: dict, timeout_s: float = 3 * 3600) -> Optional[Job]:
-        """The finished job, or None when no worker took it or it failed: then the caller does it locally."""
+    def start(self, spec: dict) -> Optional[Job]:
+        """The job a worker took, or None when none is free: then the caller does it locally."""
         with self._cond:
             if not any(self._waiting.values()):
                 return None
@@ -64,26 +100,19 @@ class Coordinator:
                 self._pending.remove(job)
                 del self._jobs[job.id]
                 return None
-        started = time.time()
-        while not job.finished.wait(min(10, SILENT_S)):
-            if time.time() - job.beat > SILENT_S or time.time() - started > timeout_s:
-                job.error = f"worker {job.worker} silent"
-                break
+            return job
+
+    def close(self, job: Job) -> None:
         with self._cond:
             self._jobs.pop(job.id, None)
         if job.error:
-            print(f"Download remoto di {spec.get('url')} su {job.worker} non riuscito, lo faccio qui: {job.error}")
-            self.discard(job)
-            return None
-        self.done_by[job.worker] = self.done_by.get(job.worker, 0) + 1
-        return job
-
-    def discard(self, job: Job) -> None:
-        for path in job.files.values():
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            print(f"Lavoro remoto {job.spec.get('url')} su {job.worker} non riuscito: {job.error}")
+        elif job.result or job.files:
+            self.done_by[job.worker] = self.done_by.get(job.worker, 0) + 1
+        # Stops a worker still waiting for its order.
+        if not job.ordered.is_set():
+            job.order = {"drop": True}
+            job.ordered.set()
 
     def claim(self, name: str) -> Optional[Job]:
         with self._cond:
@@ -157,14 +186,29 @@ def _handler(coord: Coordinator):
             job = coord.job(match.group(1)) if match else None
             if not job:
                 return self._reply(404, {"error": "no such job"})
-            action = match.group(2)
+            action, body = match.group(2), self._json()
             job.beat = time.time()
-            if action == "done":
-                job.info = self._json().get("info") or {}
+            if action == "downloaded":
+                job.info, job.sizes, job.exts = body.get("info") or {}, body.get("sizes") or {}, body.get("exts") or {}
+                job.downloaded.set()
+                deadline = time.time() + ORDER_WAIT_S
+                while not job.ordered.wait(5) and time.time() < deadline:
+                    job.beat = time.time()
+                order = job.order if job.ordered.is_set() else {"upload": True}
+                if "send" in order:
+                    order = {"send": {**order["send"], "bot_token": coord.bot_token}}
+                return self._reply(200, order)
+            if action == "sent":
+                job.result = body.get("result")
+                if not job.result:
+                    print(f"Invio da {job.worker} non riuscito, passo i file al Pi: {body.get('error')}")
+                job.sent.set()
+            elif action == "done":
                 job.finished.set()
             elif action == "fail":
-                job.error = str(self._json().get("error") or "failed")[:500]
-                job.finished.set()
+                job.error = str(body.get("error") or "failed")[:500]
+                for event in (job.downloaded, job.sent, job.finished):
+                    event.set()
             self._reply(200, {"ok": True})
 
         def do_PUT(self):

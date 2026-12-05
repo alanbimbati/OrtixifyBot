@@ -1,4 +1,5 @@
 """Helper device: takes downloads from the bot on the Pi, downloads and converts them here, sends the files back."""
+import base64
 import os
 import shutil
 import socket
@@ -48,6 +49,43 @@ def _refresh_cookies() -> None:
         print(f"Cookie non aggiornati: {e}")
 
 
+# The official Bot API takes uploads up to 50 MB; a local Bot API server on this device (WORKER_BOT_API) up to 2 GB.
+BOT_API = os.getenv("WORKER_BOT_API", "https://api.telegram.org").rstrip("/")
+UPLOAD_LIMIT = int(os.getenv("WORKER_UPLOAD_LIMIT") or (50 * 1024 * 1024 if "api.telegram.org" in BOT_API else 2000 * 1024 * 1024))
+
+
+def _send_direct(order: dict, files: dict[str, str]) -> dict:
+    """The message sent from here with the bot's token: the files never travel to the Pi."""
+    parts = {}
+    for name, spec in order["files"].items():
+        if "worker_file" in spec:
+            path = files[spec["worker_file"]]
+            if os.path.getsize(path) > UPLOAD_LIMIT:
+                raise ValueError(f"{os.path.basename(path)} over the {UPLOAD_LIMIT // 2**20} MB upload limit of {BOT_API}")
+            parts[name] = (spec.get("filename") or os.path.basename(path), open(path, "rb"))
+        else:
+            parts[name] = (spec.get("filename") or name, base64.b64decode(spec["b64"]))
+    try:
+        r = requests.post(f"{BOT_API}/bot{order['bot_token']}/{order.get('method', 'sendRichMessage')}",
+                          data=order["data"], files=parts, timeout=(10, 3600))
+    finally:
+        for part in parts.values():
+            if hasattr(part[1], "close"):
+                part[1].close()
+    body = r.json()
+    if not body.get("ok"):
+        raise RuntimeError(f"Telegram: {body.get('description') or r.text[:300]}")
+    return body["result"]
+
+
+def _upload(job_id: str, files: dict[str, str]) -> None:
+    for kind, path in files.items():
+        ext = os.path.splitext(path)[1].lstrip(".").lower() or "bin"
+        with open(path, "rb") as f:
+            session.put(f"{PI_URL}/jobs/{job_id}/file/{kind}?ext={ext}", data=f, timeout=(10, 3600)).raise_for_status()
+    session.post(f"{PI_URL}/jobs/{job_id}/done", timeout=30).raise_for_status()
+
+
 def handle(job: dict) -> None:
     url, yt_id, mode, dub = job["url"], job["yt_id"], job["mode"], job.get("dub_lang")
     print(f"Scarico {url} ({mode})", flush=True)
@@ -66,12 +104,26 @@ def handle(job: dict) -> None:
                 with main._ydl({"quiet": True, "noplaylist": True}) as ydl:
                     info = ydl.extract_info(url, download=False)
             files["audio"] = main._download_audio(url, yt_id, info, dub)
-        for kind, path in files.items():
-            ext = os.path.splitext(path)[1].lstrip(".").lower() or "bin"
-            with open(path, "rb") as f:
-                session.put(f"{PI_URL}/jobs/{job['id']}/file/{kind}?ext={ext}", data=f, timeout=(10, 3600)).raise_for_status()
-        session.post(f"{PI_URL}/jobs/{job['id']}/done", json={"info": _slim(info)}, timeout=30).raise_for_status()
-        print(f"Fatto in {time.time() - started:.0f}s: {url}", flush=True)
+        performer = (info or {}).get("channel") or (info or {}).get("uploader") or ""
+        for path in files.values():
+            main._tag_media(path, title=job.get("title") or "", performer=performer, source_url=url)
+        downloaded = time.time()
+        order = session.post(f"{PI_URL}/jobs/{job['id']}/downloaded", timeout=(10, 400), json={
+            "info": _slim(info), "sizes": {k: os.path.getsize(p) for k, p in files.items()},
+            "exts": {k: os.path.splitext(p)[1].lower() for k, p in files.items()}}).json()
+        if "send" in order:
+            try:
+                result = _send_direct(order["send"], files)
+                session.post(f"{PI_URL}/jobs/{job['id']}/sent", json={"result": result}, timeout=30)
+                print(f"Inviato da qui: scaricato in {downloaded - started:.0f}s, inviato in "
+                      f"{time.time() - downloaded:.0f}s: {url}", flush=True)
+                return
+            except Exception as e:
+                print(f"Invio diretto non riuscito, passo i file al Pi: {e}", flush=True)
+                session.post(f"{PI_URL}/jobs/{job['id']}/sent", json={"error": str(e)}, timeout=30)
+        if "drop" not in order:
+            _upload(job["id"], files)
+            print(f"File passati al Pi in {time.time() - started:.0f}s: {url}", flush=True)
     except Exception as e:
         print(f"Non riuscito {url}: {e}", flush=True)
         try:
