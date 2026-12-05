@@ -102,7 +102,53 @@ def test_instagram_carousel_read_from_embed_json(monkeypatch):
     page = '<script>{"isSidecar":true,"contextJSON":' + json.dumps(context) + ',"x":1}</script>'
     monkeypatch.setattr(articles, "_fetch", lambda url: pytypes.SimpleNamespace(ok=True, text=page))
     post = articles.instagram_post("https://www.instagram.com/p/DgXWvjNF_ft/?img_index=3")
-    assert post == articles.InstagramPost("orbita.post", "Mafia e politica", ["https://cdn/1.jpg", "https://cdn/3.jpg"])
+    assert post == articles.InstagramPost("orbita.post", "Mafia e politica",
+                                          [("photo", "https://cdn/1.jpg"), ("photo", "https://cdn/3.jpg")], complete=False)
+
+
+def test_instagram_carousel_keeps_its_videos_in_order(monkeypatch):
+    media = {"owner": {"username": "a"}, "edge_sidecar_to_children": {"edges": [
+        {"node": {"is_video": True, "display_url": "https://cdn/v.jpg", "video_url": "https://cdn/v.mp4"}},
+        {"node": {"is_video": False, "display_url": "https://cdn/p.jpg"}}]}}
+    page = '"contextJSON":' + json.dumps(json.dumps({"gql_data": {"shortcode_media": media}}))
+    monkeypatch.setattr(articles, "_fetch", lambda url: pytypes.SimpleNamespace(ok=True, text=page))
+    post = articles.instagram_post("https://www.instagram.com/p/X/")
+    assert post.media == [("video", "https://cdn/v.mp4"), ("photo", "https://cdn/p.jpg")] and post.complete
+
+
+def _post_message():
+    return pytypes.SimpleNamespace(chat=pytypes.SimpleNamespace(id=5, type="private"), message_id=9)
+
+
+def test_post_with_several_pictures_is_one_swipeable_rich_message(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, files=None, **k: sent.append((method, data, files)) or {"message_id": 1})
+    main._send_post(_post_message(), "<b>@a</b>\n\nriga 1\nriga 2", [("photo", b"P"), ("video", b"V"), ("photo", "https://x/3.jpg")])
+    (method, data, files), = sent
+    rich = json.loads(data["rich_message"])
+    assert method == "sendRichMessage" and json.loads(data["reply_parameters"])["message_id"] == 9
+    assert rich["html"] == ('<tg-slideshow><img src="tg://photo?id=m0"><video src="tg://video?id=m1"></video>'
+                            '<img src="tg://photo?id=m2"></tg-slideshow><p><b>@a</b></p><p>riga 1<br>riga 2</p>')
+    assert [m["media"]["media"] for m in rich["media"]] == ["attach://m0", "attach://m1", "https://x/3.jpg"]
+    assert sorted(files) == ["m0", "m1"]
+
+
+def test_single_picture_post_has_no_slideshow(monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "_tg_post", lambda method, data, files=None, **k: sent.append(data) or {"message_id": 1})
+    main._send_post(_post_message(), "testo", [("photo", "https://x/1.jpg")])
+    assert json.loads(sent[0]["rich_message"])["html"] == '<img src="tg://photo?id=m0"><p>testo</p>'
+
+
+def test_post_falls_back_to_an_album_when_telegram_refuses_the_rich_message(monkeypatch):
+    def refuse(method, data, files=None, **k):
+        raise RuntimeError("Bad Request: can't parse rich message")
+    albums = []
+    monkeypatch.setattr(main, "_tg_post", refuse)
+    monkeypatch.setattr(main.bot, "send_media_group", lambda chat, media, **k: albums.append(media))
+    main._send_post(_post_message(), "testo", [("photo", f"https://x/{i}.jpg") for i in range(12)])
+    album, = albums
+    assert len(album) == 10 and album[0].caption == "testo"
 
 
 def test_instagram_single_photo_read_from_html(monkeypatch):
@@ -112,7 +158,7 @@ def test_instagram_single_photo_read_from_html(monkeypatch):
             '<div class="CaptionComments">View all</div></div></div>')
     monkeypatch.setattr(articles, "_fetch", lambda url: pytypes.SimpleNamespace(ok=True, text=page))
     post = articles.instagram_post("https://www.instagram.com/p/DfpBUcxAvgl/")
-    assert post == articles.InstagramPost("idealistait", "Best of the World\n2027", ["https://cdn/a.jpg?x=1&y=2"])
+    assert post == articles.InstagramPost("idealistait", "Best of the World\n2027", [("photo", "https://cdn/a.jpg?x=1&y=2")])
 
 
 def test_private_board_left_open_by_a_restart_is_corrected_at_startup(monkeypatch, fresh_db):

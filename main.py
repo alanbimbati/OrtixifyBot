@@ -3069,36 +3069,70 @@ def _send_tweet(message: types.Message, url: str) -> bool:
         f'{head}\n\n{html.escape(tweet.get("text") or "", quote=False)}\n\n{_source_html(link, author.get("name") or author.get("screen_name") or "")}',
         message.chat.id,
     )
-    photos = [m["url"] for m in (tweet.get("media") or {}).get("photos") or [] if m.get("url")][:10]
+    photos = [("photo", m["url"]) for m in (tweet.get("media") or {}).get("photos") or [] if m.get("url")]
     _send_post(message, text, photos)
     return True
 
 
-def _send_post(message: types.Message, text: str, photos: list) -> None:
+def _post_html(text: str, kinds: list[str]) -> str:
+    tags = [f'<img src="tg://photo?id=m{i}">' if kind == "photo" else f'<video src="tg://video?id=m{i}"></video>'
+            for i, kind in enumerate(kinds)]
+    # Several pictures swipe one after the other, as the carousel does on the app.
+    gallery = f"<tg-slideshow>{''.join(tags)}</tg-slideshow>" if len(tags) > 1 else "".join(tags)
+    return gallery + "".join(f"<p>{p.strip().replace(chr(10), '<br>')}</p>" for p in text.split("\n\n") if p.strip())
+
+
+def _send_rich_post(message: types.Message, text: str, media: list) -> Optional[dict]:
+    files, items = {}, []
+    for i, (kind, content) in enumerate(media):
+        ref = f"m{i}"
+        if isinstance(content, bytes):
+            files[ref] = (f"{ref}.{'jpg' if kind == 'photo' else 'mp4'}", content)
+            content = f"attach://{ref}"
+        items.append({"id": ref, "media": {"type": kind, "media": content}})
+    data = {"chat_id": str(message.chat.id),
+            "rich_message": json.dumps({"html": _post_html(text, [k for k, _ in media]), "media": items})}
+    msg_id = _get_msg_id(message)
+    if msg_id and msg_id > 0:
+        data["reply_parameters"] = json.dumps({"message_id": msg_id, "allow_sending_without_reply": True})
+    try:
+        return _send_with_retry(_tg_post, "sendRichMessage", data, files or None, timeout_s=60 * 10)
+    except Exception as e:
+        print(f"Post in un messaggio unico non inviato, passo all'album: {e}")
+        return None
+
+
+def _send_post(message: types.Message, text: str, media: list) -> None:
+    """media: ("photo" | "video", URL or the file's bytes) pairs, shown as one swipeable carousel."""
+    if media and _send_rich_post(message, text, media):
+        return
     msg_id = _get_msg_id(message)
     reply_to = msg_id if msg_id and msg_id > 0 else None
+    album = [(types.InputMediaPhoto if kind == "photo" else types.InputMediaVideo)(content) for kind, content in media[:10]]
     # A caption holds 1024 characters, a message 4096: a long post goes as text after the photos.
-    if photos and len(re.sub(r"<[^>]+>", "", text)) <= CAPTION_LIMIT:
-        media = [types.InputMediaPhoto(p, caption=text if i == 0 else None, parse_mode="HTML") for i, p in enumerate(photos)]
-        bot.send_media_group(message.chat.id, media, reply_to_message_id=reply_to)
+    if album and len(re.sub(r"<[^>]+>", "", text)) <= CAPTION_LIMIT:
+        album[0].caption, album[0].parse_mode = text, "HTML"
+        bot.send_media_group(message.chat.id, album, reply_to_message_id=reply_to)
     else:
-        if photos:
-            bot.send_media_group(message.chat.id, [types.InputMediaPhoto(p) for p in photos], reply_to_message_id=reply_to)
+        if album:
+            bot.send_media_group(message.chat.id, album, reply_to_message_id=reply_to)
         bot.send_message(message.chat.id, text[:TEXT_LIMIT], parse_mode="HTML", disable_web_page_preview=True,
                          reply_to_message_id=reply_to)
 
 
-def _send_instagram(message: types.Message, url: str) -> bool:
+def _send_instagram(message: types.Message, url: str, carousel_only: bool = False) -> bool:
     post = articles.instagram_post(url)
-    if not post:
+    if not post or (carousel_only and (len(post.media) < 2 or not post.complete)):
         return False
-    # Telegram often fails to fetch from Instagram's CDN by URL: the photos go up as files.
-    photos = []
-    for photo_url in post.photos:
-        resp = requests.get(photo_url, timeout=30, headers={"User-Agent": articles.USER_AGENT})
+    # Telegram often fails to fetch from Instagram's CDN by URL: the files go up as bytes.
+    media = []
+    for kind, media_url in post.media:
+        resp = requests.get(media_url, timeout=60, headers={"User-Agent": articles.USER_AGENT})
         if resp.ok and resp.content:
-            photos.append(resp.content)
-    if not photos:
+            media.append((kind, resp.content))
+        elif carousel_only:
+            return False
+    if not media:
         return False
     author = html.escape(post.author, quote=False)
     head = f"<b>@{author}</b>\n\n" if author else ""
@@ -3106,7 +3140,7 @@ def _send_instagram(message: types.Message, url: str) -> bool:
         f"{head}{html.escape(post.caption, quote=False)}\n\n{_source_html(url, post.author or 'Instagram')}",
         message.chat.id,
     )
-    _send_post(message, text, photos)
+    _send_post(message, text, media)
     return True
 
 
@@ -3394,6 +3428,14 @@ def _process_download(task: DownloadTask) -> None:
             return
         if task.board:
             task.board.set(url, "sto scaricando")
+        # yt-dlp would keep only one video of an Instagram carousel: its photos and videos go as one post.
+        if not task.from_subscription and not task.publish_to and re.search(r"(?://|\.)instagram\.com/p/", url):
+            try:
+                if _send_instagram(message, url, carousel_only=True):
+                    ok = True
+                    return
+            except Exception as e:
+                print(f"Carosello Instagram non letto ({url}), provo yt-dlp: {e}")
 
         preview_opts = {"quiet": True, "noplaylist": True}
         _impersonate.on = False

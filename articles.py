@@ -144,11 +144,14 @@ _INSTAGRAM_POST = re.compile(r"instagram\.com/(?:[\w.]+/)?(?:p|reels?|tv)/([\w-]
 class InstagramPost(NamedTuple):
     author: str
     caption: str
-    photos: list[str]
+    # ("photo" | "video", url), in the carousel's order.
+    media: list[tuple[str, str]]
+    # False when the embed left out a video's file: yt-dlp has to fetch that post instead.
+    complete: bool = True
 
 
 def instagram_post(url: str) -> Optional[InstagramPost]:
-    """A photo post, read from its public embed page: yt-dlp only extracts videos."""
+    """A post's photos and videos, read from its public embed page: yt-dlp skips a carousel's photos."""
     match = _INSTAGRAM_POST.search(url)
     if not match:
         return None
@@ -167,23 +170,26 @@ def instagram_post(url: str) -> Optional[InstagramPost]:
             media = {}
     if media:
         nodes = [e["node"] for e in (media.get("edge_sidecar_to_children") or {}).get("edges") or []] or [media]
-        photos = [n["display_url"] for n in nodes if not n.get("is_video") and n.get("display_url")]
+        items = [("video", n["video_url"]) if n.get("is_video") else ("photo", n["display_url"])
+                 for n in nodes if n.get("video_url" if n.get("is_video") else "display_url")]
+        complete = len(items) == len(nodes)
         captions = (media.get("edge_media_to_caption") or {}).get("edges") or []
         caption = captions[0]["node"].get("text", "") if captions else ""
         author = (media.get("owner") or {}).get("username", "")
     else:
         # Single photos and some carousels come without the JSON: only the first photo is in the HTML.
         page = lxml.html.fromstring(re.sub(r"<br\s*/?>", "\n", text))
-        photos = page.xpath('//img[contains(@class, "EmbeddedMediaImage")]/@src')
+        items = [("photo", src) for src in page.xpath('//img[contains(@class, "EmbeddedMediaImage")]/@src')]
+        complete = len(items) == 1
         author = page.xpath('string(//*[contains(@class, "UsernameText")])').strip()
         caption = ""
         for box in page.xpath('//div[@class="Caption"]')[:1]:
             for extra in box.xpath('.//a[contains(@class, "CaptionUsername")] | .//div[contains(@class, "CaptionComments")]'):
                 extra.drop_tree()
             caption = box.text_content().strip()
-    if not photos:
+    if not items:
         return None
-    return InstagramPost(author, caption, photos[:10])
+    return InstagramPost(author, caption, items, complete)
 
 
 _NAVIGATION_HOSTS = ("maps.google.", "maps.app.goo.gl", "maps.apple.com", "waze.com", "openstreetmap.org",
