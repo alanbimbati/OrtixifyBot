@@ -1938,6 +1938,8 @@ def _delegate(task: "DownloadTask", *, yt_id: str, title: str, source_url: str, 
         return None
     job = coordinator.start({"url": task.url, "yt_id": yt_id, "mode": task.mode, "dub_lang": dub_lang,
                              "title": title, "max_bytes": EFFECTIVE_MAX_UPLOAD_BYTES, "order": order,
+                             # The sponsors are in the Pi's database: the helper writes the tags it is given.
+                             "tags": _media_tags(title, performer or "", task.url),
                              "impersonate": bool(getattr(_impersonate, "on", False))})
     if not job:
         return None

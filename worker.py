@@ -20,6 +20,9 @@ import requests  # noqa: E402
 
 import main  # noqa: E402
 
+# Nothing here should read the bot's database, but a stray read must not crash a finished download.
+main.storage.init_db(main.DB_PATH)
+
 # The official Bot API takes uploads up to 50 MB; a local Bot API server on this device (WORKER_BOT_API) up to 2 GB.
 BOT_API = os.getenv("WORKER_BOT_API", "https://api.telegram.org").rstrip("/")
 UPLOAD_LIMIT = int(os.getenv("WORKER_UPLOAD_LIMIT") or (50 * 2**20 if "api.telegram.org" in BOT_API else 2000 * 2**20))
@@ -97,6 +100,7 @@ def _download(job: dict, progress: Progress) -> tuple[dict, dict]:
     finally:
         main._ydl = base_ydl
     progress.set("tag")
+    main._media_tags = lambda *a, **k: job.get("tags") or {}
     performer = (info or {}).get("channel") or (info or {}).get("uploader") or ""
     for path in files.values():
         main._tag_media(path, title=job.get("title") or "", performer=performer, source_url=url)

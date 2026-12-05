@@ -140,7 +140,8 @@ rifà il link da sé. Dai server ufficiali un bot carica al massimo 50 MB: per i
 deve avere un suo Local Bot API Server (`WORKER_BOT_API`), altrimenti il Pi riprende il link.
 Il Pi ne fa 2 alla volta da solo, più uno per ogni aiutante libero.
 
-- Su un PC con Docker: `WORKER_TOKEN=... scripts/worker.sh [http://192.168.1.21:8766] [nome]`
+- Su un PC con Docker: `WORKER_TOKEN=... TELEGRAM_API_ID=... TELEGRAM_API_HASH=... scripts/worker.sh [http://192.168.1.21:8766] [nome]`
+  (id e hash come nel `.env` del Pi: avviano anche un Local Bot API Server sul PC, così l'aiutante invia fino a 2 GB)
 - Senza Docker (es. Termux su Android, non ancora provato): Python 3.11, ffmpeg e `pip install -r requirements.txt`,
   poi `ORTIXIFY_URL=http://192.168.1.21:8766 WORKER_TOKEN=... WORKER_NAME=tablet python worker.py`
 - `/aiutanti` (solo admin) mostra chi è collegato, cosa sta scaricando e quanti download ha fatto.
