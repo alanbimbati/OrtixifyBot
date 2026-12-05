@@ -1,22 +1,23 @@
-"""Other devices on the LAN (worker.py) download, convert and send for the bot; the Pi keeps queue and message."""
+"""Other devices on the LAN (worker.py) take whole downloads: they download, convert and send the message."""
 import hmac
 import json
 import os
-import re
 import secrets
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 CLAIM_WAIT_S = 25
-# A job nobody takes within this goes back to the Pi.
+# A job nobody takes within this stays with the Pi.
 OFFER_WAIT_S = 3
-# A worker that stops beating is gone (switched off, out of Wi-Fi): the Pi does the job itself.
-SILENT_S = 90
-# How long a worker waits for the Pi to say what to do with the downloaded files.
-ORDER_WAIT_S = 300
-_PATH_RE = re.compile(r"^/jobs/(\w+)/(alive|downloaded|sent|done|fail|file/(video|audio))$")
+# Helpers report every 15 s: this long without news and the helper is gone (off, out of Wi-Fi).
+CHECK_S = 15
+SILENT_S = 60
+# Alive but stuck on the same byte this long (a hung download or upload): the Pi takes the job back.
+STALLED_S = 600
+_PATH_RE = re.compile(r"^/jobs/(\w+)/(alive|sent|fail)$")
 
 
 class Job:
@@ -24,57 +25,51 @@ class Job:
         self.id = secrets.token_hex(8)
         self.spec = spec
         self.worker: Optional[str] = None
-        self.beat = time.time()
-        self.downloaded = threading.Event()
-        self.ordered = threading.Event()
-        self.sent = threading.Event()
+        self.beat = self.moved = time.time()
+        self.progress: dict = {}
         self.finished = threading.Event()
-        self.order: dict = {}
-        self.info: Optional[dict] = None
-        self.sizes: dict[str, int] = {}
-        self.exts: dict[str, str] = {}
+        self.dropped = False
         self.result: Optional[dict] = None
-        self.files: dict[str, str] = {}
         self.error: Optional[str] = None
 
-    def _wait(self, event: threading.Event, timeout_s: float = 3 * 3600) -> bool:
-        started = time.time()
-        while not event.wait(min(10, SILENT_S)):
-            if self.error or time.time() - self.beat > SILENT_S or time.time() - started > timeout_s:
-                self.error = self.error or f"worker {self.worker} silent"
-                return False
-        return not self.error
+    def report(self, progress: dict) -> None:
+        self.beat = time.time()
+        if progress and progress != self.progress:
+            self.progress, self.moved = progress, self.beat
 
-    def wait_downloaded(self) -> bool:
-        return self._wait(self.downloaded)
+    def status(self) -> str:
+        p = self.progress
+        mb = f" {p['bytes'] / 2**20:.0f} MB" if p.get("bytes") else ""
+        return f"{p.get('stage', 'avvio')}{mb}"
 
-    def send(self, data: dict, files: dict) -> Optional[dict]:
-        """Has the worker upload its files and send `data`; None if it could not (then fetch() the files)."""
-        self.order = {"send": {"data": data, "files": files}}
-        self.ordered.set()
-        if not self._wait(self.sent):
-            return None
+    def wait(self, on_check=None) -> Optional[dict]:
+        """The sent message, or None when the helper failed, went silent or got stuck: then the Pi does it."""
+        while not self.finished.wait(CHECK_S):
+            now = time.time()
+            if now - self.beat > SILENT_S:
+                self.error = f"no news for {now - self.beat:.0f} s"
+            elif now - self.moved > STALLED_S:
+                self.error = f"stuck at {self.status()} for {now - self.moved:.0f} s"
+            if self.error:
+                # Told at its next report, so a late upload does not send the message twice.
+                self.dropped = True
+                return None
+            if on_check:
+                on_check(self)
         return self.result
-
-    def fetch(self) -> dict[str, str]:
-        """The files on the Pi, for the Pi to send them: empty if the worker could not hand them over."""
-        if not self.ordered.is_set():
-            self.order = {"upload": True}
-            self.ordered.set()
-        return self.files if self._wait(self.finished) else {}
 
 
 class Coordinator:
-    def __init__(self, token: str, download_dir: str, cookies_file: str = "", bot_token: str = ""):
+    def __init__(self, token: str, cookies_file: str = "", bot_token: str = ""):
         self.token = token
         self.bot_token = bot_token
-        self.download_dir = download_dir
         self.cookies_file = cookies_file
         self._cond = threading.Condition()
         self._pending: list[Job] = []
         self._jobs: dict[str, Job] = {}
         self._waiting: dict[str, int] = {}
         self.done_by: dict[str, int] = {}
+        self.taken_back: dict[str, int] = {}
 
     def idle_workers(self) -> list[str]:
         with self._cond:
@@ -82,10 +77,10 @@ class Coordinator:
 
     def busy_workers(self) -> dict[str, str]:
         with self._cond:
-            return {j.worker: j.spec.get("url", "") for j in self._jobs.values() if j.worker}
+            return {j.worker: f"{j.spec.get('url', '')} ({j.status()})" for j in self._jobs.values() if j.worker}
 
     def start(self, spec: dict) -> Optional[Job]:
-        """The job a worker took, or None when none is free: then the caller does it locally."""
+        """The job a helper took, or None when none is free."""
         with self._cond:
             if not any(self._waiting.values()):
                 return None
@@ -103,16 +98,17 @@ class Coordinator:
             return job
 
     def close(self, job: Job) -> None:
-        with self._cond:
-            self._jobs.pop(job.id, None)
-        if job.error:
-            print(f"Lavoro remoto {job.spec.get('url')} su {job.worker} non riuscito: {job.error}")
-        elif job.result or job.files:
+        # Kept a while once dropped, so the helper still finds it and hears it must stop.
+        if not job.dropped:
+            with self._cond:
+                self._jobs.pop(job.id, None)
+        else:
+            threading.Timer(SILENT_S * 2, lambda: self._jobs.pop(job.id, None)).start()
+        if job.result:
             self.done_by[job.worker] = self.done_by.get(job.worker, 0) + 1
-        # Stops a worker still waiting for its order.
-        if not job.ordered.is_set():
-            job.order = {"drop": True}
-            job.ordered.set()
+        else:
+            self.taken_back[job.worker] = self.taken_back.get(job.worker, 0) + 1
+            print(f"Ripreso dal Pi {job.spec.get('url')} (aiutante {job.worker}): {job.error}")
 
     def claim(self, name: str) -> Optional[Job]:
         with self._cond:
@@ -124,7 +120,8 @@ class Coordinator:
                 if not self._pending:
                     return None
                 job = self._pending.pop(0)
-                job.worker, job.beat = name, time.time()
+                job.worker = name
+                job.report({})
                 self._cond.notify_all()
                 return job
             finally:
@@ -181,59 +178,22 @@ def _handler(coord: Coordinator):
             if self.path == "/claim":
                 name = str(self._json().get("name") or self.client_address[0])[:40]
                 job = coord.claim(name)
-                return self._reply(200, {"id": job.id, **job.spec}) if job else self._reply(204)
+                if not job:
+                    return self._reply(204)
+                return self._reply(200, {"id": job.id, **job.spec, "bot_token": coord.bot_token})
             match = _PATH_RE.match(self.path)
             job = coord.job(match.group(1)) if match else None
-            if not job:
-                return self._reply(404, {"error": "no such job"})
+            if not job or job.dropped:
+                return self._reply(200, {"drop": True})
             action, body = match.group(2), self._json()
-            job.beat = time.time()
-            if action == "downloaded":
-                job.info, job.sizes, job.exts = body.get("info") or {}, body.get("sizes") or {}, body.get("exts") or {}
-                job.downloaded.set()
-                deadline = time.time() + ORDER_WAIT_S
-                while not job.ordered.wait(5) and time.time() < deadline:
-                    job.beat = time.time()
-                order = job.order if job.ordered.is_set() else {"upload": True}
-                if "send" in order:
-                    order = {"send": {**order["send"], "bot_token": coord.bot_token}}
-                return self._reply(200, order)
-            if action == "sent":
-                job.result = body.get("result")
-                if not job.result:
-                    print(f"Invio da {job.worker} non riuscito, passo i file al Pi: {body.get('error')}")
-                job.sent.set()
-            elif action == "done":
+            if action == "alive":
+                job.report(body.get("progress") or {})
+            elif action == "sent":
+                job.result = body.get("result") or None
                 job.finished.set()
             elif action == "fail":
                 job.error = str(body.get("error") or "failed")[:500]
-                for event in (job.downloaded, job.sent, job.finished):
-                    event.set()
-            self._reply(200, {"ok": True})
-
-        def do_PUT(self):
-            if not self._authorized():
-                return
-            match = _PATH_RE.match(self.path.split("?", 1)[0])
-            job = coord.job(match.group(1)) if match and match.group(3) else None
-            ext = (re.search(r"[?&]ext=([a-z0-9]{1,5})\b", self.path) or [None, "bin"])[1]
-            if not job:
-                return self._reply(404, {"error": "no such job"})
-            kind = match.group(3)
-            path = os.path.join(coord.download_dir, f"{job.spec['yt_id']}_{kind}.{ext}")
-            left = int(self.headers.get("Content-Length") or 0)
-            with open(path, "wb") as f:
-                while left > 0:
-                    chunk = self.rfile.read(min(left, 1 << 20))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    left -= len(chunk)
-                    job.beat = time.time()
-            if left:
-                os.remove(path)
-                return self._reply(400, {"error": "upload cut short"})
-            job.files[kind] = path
-            self._reply(200, {"ok": True})
+                job.finished.set()
+            self._reply(200, {"drop": False})
 
     return Handler

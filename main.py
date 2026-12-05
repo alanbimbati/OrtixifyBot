@@ -1824,12 +1824,11 @@ def _rich_bundle_html(title: str, source_url: str, kinds: list[str], for_chat: A
 
 def _send_rich_bundle(chat_id: int, *, title: str, source_url: str, source_name: str = "",
                       description: str = "", photo: Optional[dict] = None, video: Optional[dict] = None,
-                      audio: Optional[dict] = None, remote_job: Optional[remote.Job] = None) -> Optional[dict]:
+                      audio: Optional[dict] = None) -> Optional[dict]:
     """Preview, video and audio in one rich message, so the sponsor block appears once.
 
     Each item is an InputMedia without its type: "media" is a file_id; "path", "filename" and a
-    "thumbnail" path stand for a local file, "remote" for a file on remote_job's helper, which sends it.
-    None means: send them as separate messages instead.
+    "thumbnail" path stand for a local file. None means: send them as separate messages instead.
     """
     # The video shows its own first frame: a cover above it would only repeat it.
     if video:
@@ -1838,7 +1837,7 @@ def _send_rich_bundle(chat_id: int, *, title: str, source_url: str, source_name:
     if len(items) < 2:
         return None
     # Local files only go by path (file://): without the local server they would need a multipart upload.
-    if not LOCAL_FILES and not remote_job and any("path" in v for v in items.values()):
+    if not LOCAL_FILES and any("path" in v for v in items.values()):
         return None
 
     link_dir = tempfile.mkdtemp(prefix="rich_", dir=DOWNLOAD_DIR)
@@ -1856,41 +1855,104 @@ def _send_rich_bundle(chat_id: int, *, title: str, source_url: str, source_name:
         os.link(path, linked)
         return f"file://{linked}"
 
-    def attach(name: str, path: str, filename: str) -> str:
-        # The helper uploads these with its own files: small, so they travel inside the order.
-        with open(path, "rb") as f:
-            uploads[name] = {"b64": base64.b64encode(f.read()).decode(), "filename": filename}
-        return f"attach://{name}"
-
-    uploads: dict = {}
     try:
         media = []
         for kind, item in items.items():
             item = {k: v for k, v in item.items() if v is not None}
-            path, filename, on_helper = item.pop("path", None), item.pop("filename", None), item.pop("remote", None)
-            if on_helper:
-                uploads[kind] = {"worker_file": on_helper, "filename": filename}
-                item["media"] = f"attach://{kind}"
-            elif path:
-                name = filename or os.path.basename(path)
-                item["media"] = attach(kind, path, name) if remote_job else by_path(path, name)
+            path, filename = item.pop("path", None), item.pop("filename", None)
+            if path:
+                item["media"] = by_path(path, filename or os.path.basename(path))
             if item.get("thumbnail"):
-                item["thumbnail"] = (attach(f"{kind}_thumb", item["thumbnail"], f"{kind}_thumb.jpg") if remote_job
-                                     else by_path(item["thumbnail"], f"{kind}_thumb.jpg"))
+                item["thumbnail"] = by_path(item["thumbnail"], f"{kind}_thumb.jpg")
             media.append({"id": kind, "media": {"type": kind, **item}})
         rich = {"html": _rich_bundle_html(title, source_url, list(items), chat_id, source_name, description), "media": media}
-        data = {"chat_id": str(chat_id), "rich_message": json.dumps(rich)}
-        if remote_job:
-            target = getattr(_topic, "value", None)
-            if target and str(chat_id) == str(target[0]):
-                data["message_thread_id"] = str(target[1])
-            return remote_job.send(data, uploads)
-        return _send_with_retry(_tg_post, "sendRichMessage", data, timeout_s=60 * 20)
+        return _send_with_retry(_tg_post, "sendRichMessage",
+                                {"chat_id": str(chat_id), "rich_message": json.dumps(rich)}, timeout_s=60 * 20)
     except Exception as e:
         print(f"Messaggio unico non inviato, passo ai messaggi separati: {e}")
         return None
     finally:
         shutil.rmtree(link_dir, ignore_errors=True)
+
+
+def _rich_bundle_order(chat_id: int, *, title: str, source_url: str, source_name: str = "",
+                       description: str = "", photo: Optional[dict] = None, video: Optional[dict] = None,
+                       audio: Optional[dict] = None) -> Optional[dict]:
+    """_send_rich_bundle's message for a helper to send: "remote" names a file the helper downloads itself."""
+    if video:
+        photo = None
+    items = {k: v for k, v in (("photo", photo), ("video", video), ("audio", audio)) if v}
+    if len(items) < 2:
+        return None
+    files, media = {}, []
+
+    def attach(name: str, path: str, filename: str) -> str:
+        # Covers and thumbnails are small: they travel inside the order.
+        with open(path, "rb") as f:
+            files[name] = {"b64": base64.b64encode(f.read()).decode(), "filename": filename}
+        return f"attach://{name}"
+
+    for kind, item in items.items():
+        item = {k: v for k, v in item.items() if v is not None}
+        on_helper, path, filename = item.pop("remote", None), item.pop("path", None), item.pop("filename", None)
+        if on_helper:
+            files[kind] = {"worker_file": on_helper, "filename": filename}
+            item["media"] = f"attach://{kind}"
+        else:
+            item["media"] = attach(kind, path, filename or os.path.basename(path))
+        if item.get("thumbnail"):
+            item["thumbnail"] = attach(f"{kind}_thumb", item["thumbnail"], f"{kind}_thumb.jpg")
+        media.append({"id": kind, "media": {"type": kind, **item}})
+    rich = {"html": _rich_bundle_html(title, source_url, list(items), chat_id, source_name, description), "media": media}
+    data = {"chat_id": str(chat_id), "rich_message": json.dumps(rich)}
+    target = getattr(_topic, "value", None)
+    if target and str(chat_id) == str(target[0]):
+        data["message_thread_id"] = str(target[1])
+    if str(chat_id) in _plain_emoji_chats:
+        data = _without_custom_emoji(data)
+    return {"method": "sendRichMessage", "data": data, "files": files}
+
+
+def _delegate(task: "DownloadTask", *, yt_id: str, title: str, source_url: str, source_name: str,
+              info: dict, dub_lang: Optional[str], show: dict) -> Optional[dict]:
+    """A helper downloads, converts and sends the whole thing; None: none is free or it failed, the Pi does it."""
+    chat_id = task.message.chat.id
+    if not coordinator or not coordinator.idle_workers() or str(chat_id) in _unreachable_chats:
+        return None
+    thumb = _prepare_thumbnail(_reachable_thumbnail(info, yt_id), yt_id)
+    cover = _full_thumbnail(yt_id) if show["thumb"] else None
+    stem = _safe_filename(title)
+    duration = int(info.get("duration") or 0) or None
+    performer = info.get("channel") or info.get("uploader") or None
+    order = _rich_bundle_order(
+        chat_id, title=title, source_url=source_url, source_name=source_name,
+        description=info.get("description") or "",
+        photo={"path": cover} if cover else None,
+        video={"remote": "video", "filename": f"{stem}.mp4", "thumbnail": thumb, "duration": duration,
+               "supports_streaming": True} if task.mode in ["V", "B"] else None,
+        audio={"remote": "audio", "filename": f"{stem}.mp3", "thumbnail": thumb, "title": title,
+               "duration": duration, "performer": performer[:64] if performer else None}
+        if task.mode in ["A", "B"] else None,
+    )
+    if not order:
+        return None
+    job = coordinator.start({"url": task.url, "yt_id": yt_id, "mode": task.mode, "dub_lang": dub_lang,
+                             "title": title, "max_bytes": EFFECTIVE_MAX_UPLOAD_BYTES, "order": order,
+                             "impersonate": bool(getattr(_impersonate, "on", False))})
+    if not job:
+        return None
+
+    def show_progress(j: remote.Job) -> None:
+        if task.board:
+            task.board.set(task.url, f"{j.worker}: {j.status()}", label=title)
+
+    show_progress(job)
+    try:
+        return job.wait(show_progress)
+    finally:
+        coordinator.close(job)
+        if not job.result and task.board:
+            task.board.set(task.url, "lo riprendo io", label=title)
 
 
 def _rich_file_ids(result: dict) -> dict:
@@ -2362,7 +2424,9 @@ def handle_workers(message: types.Message) -> None:
     lines = [f"🟢 {n}: libero" for n in coordinator.idle_workers()]
     lines += [f"⏬ {n}: {u}" for n, u in coordinator.busy_workers().items()]
     done = ", ".join(f"{n} {c}" for n, c in coordinator.done_by.items()) or "nessuno"
-    bot.reply_to(message, "\n".join(lines or ["Nessun aiutante collegato."]) + f"\n\nFatti dall'avvio: {done}",
+    back = ", ".join(f"{n} {c}" for n, c in coordinator.taken_back.items()) or "nessuno"
+    bot.reply_to(message, "\n".join(lines or ["Nessun aiutante collegato."])
+                 + f"\n\nInviati dagli aiutanti dall'avvio: {done}\nRipresi dal Pi: {back}",
                  disable_web_page_preview=True)
 
 
@@ -3595,112 +3659,80 @@ def _process_download(task: DownloadTask) -> None:
         else:
             video_path = None
             audio_path = None
-
-            def download_here():
-                video, audio, got = None, None, info_preview
+            msg_rich = _delegate(task, yt_id=yt_id, title=title, source_url=source_url, source_name=source_name,
+                                 info=info_preview, dub_lang=dub_lang, show=show)
+            if msg_rich is None:
                 with _local_slots:
                     if mode in ["V", "B"]:
-                        video, got = _download_video(url, yt_id, dub_lang)
+                        video_path, info = _download_video(url, yt_id, dub_lang)
                     if mode in ["A", "B"]:
-                        audio = _download_audio(url, yt_id, got, dub_lang)
-                for path in (video, audio):
+                        audio_path = _download_audio(url, yt_id, info if 'info' in locals() else info_preview, dub_lang)
+                
+                meta = info if 'info' in locals() else info_preview
+                thumb_url = _reachable_thumbnail(meta, yt_id)
+                small_thumb = _prepare_thumbnail(thumb_url, yt_id)
+                duration = int(meta.get("duration") or 0) or None
+                performer = meta.get("channel") or meta.get("uploader") or None
+
+                for path in (video_path, audio_path):
                     if path:
-                        _tag_media(path, title=title, performer=got.get("channel") or got.get("uploader") or "",
-                                   source_url=url)
-                return video, audio, got
+                        _tag_media(path, title=title, performer=performer or "", source_url=url)
 
-            remote_job = coordinator.start({"url": url, "yt_id": yt_id, "mode": mode, "dub_lang": dub_lang,
-                                            "title": title, "max_bytes": EFFECTIVE_MAX_UPLOAD_BYTES,
-                                            "impersonate": bool(getattr(_impersonate, "on", False))}) if coordinator else None
-            if remote_job and not remote_job.wait_downloaded():
-                coordinator.close(remote_job)
-                remote_job = None
-            if remote_job:
-                # The files stay on the helper, which sends them itself: the Pi only writes the message.
-                info = {**info_preview, **(remote_job.info or {})}
-                if task.board:
-                    task.board.set(url, f"invio da {remote_job.worker}", label=title)
-            else:
-                video_path, audio_path, info = download_here()
-            remote_exts = remote_job.exts if remote_job else {}
-
-            meta = info
-            thumb_url = _reachable_thumbnail(meta, yt_id)
-            small_thumb = _prepare_thumbnail(thumb_url, yt_id)
-            duration = int(meta.get("duration") or 0) or None
-            performer = meta.get("channel") or meta.get("uploader") or None
-
-            stem = _safe_filename(title)
-
-            def source(kind: str, path: Optional[str], default_ext: str) -> Optional[dict]:
-                if path:
-                    return {"path": path, "filename": f"{stem}{os.path.splitext(path)[1] or default_ext}"}
-                if kind in remote_exts:
-                    return {"remote": kind, "filename": f"{stem}{remote_exts[kind] or default_ext}"}
-                return None
-
-            video_src, audio_src = source("video", video_path, ".mp4"), source("audio", audio_path, ".mp3")
-            photo_jpg = _full_thumbnail(yt_id) if show["thumb"] else None
-            msg_rich = _send_rich_bundle(
-                message.chat.id, title=title, source_url=source_url, source_name=source_name,
-                description=info_preview.get("description") or "",
-                photo={"path": photo_jpg} if photo_jpg else None,
-                video={**video_src, "thumbnail": small_thumb, "duration": duration, "width": meta.get("width") or None,
-                       "height": meta.get("height") or None, "supports_streaming": True}
-                if video_src and mode in ["V", "B"] else None,
-                audio={**audio_src, "thumbnail": small_thumb, "title": title, "duration": duration,
-                       "performer": performer[:64] if performer else None}
-                if audio_src and mode in ["A", "B"] else None,
-                remote_job=remote_job,
-            )
-            if remote_job:
+                stem = _safe_filename(title)
+                photo_jpg = _full_thumbnail(yt_id) if show["thumb"] else None
+                msg_rich = _send_rich_bundle(
+                    message.chat.id, title=title, source_url=source_url, source_name=source_name,
+                    description=info_preview.get("description") or "",
+                    photo={"path": photo_jpg} if photo_jpg else None,
+                    video={"path": video_path, "filename": f"{stem}{os.path.splitext(video_path)[1] or '.mp4'}",
+                           "thumbnail": small_thumb, "duration": duration, "width": meta.get("width") or None,
+                           "height": meta.get("height") or None, "supports_streaming": True}
+                    if video_path and mode in ["V", "B"] else None,
+                    audio={"path": audio_path, "filename": f"{stem}{os.path.splitext(audio_path)[1] or '.mp3'}",
+                           "thumbnail": small_thumb, "title": title, "duration": duration,
+                           "performer": performer[:64] if performer else None}
+                    if audio_path and mode in ["A", "B"] else None,
+                )
                 if msg_rich is None:
-                    # Too big for the helper's upload, or Telegram refused it there: the Pi sends as usual.
-                    files = remote_job.fetch()
-                    video_path, audio_path = files.get("video"), files.get("audio")
-                coordinator.close(remote_job)
-                if msg_rich is None and not (video_path or audio_path):
-                    video_path, audio_path, info = download_here()
-            if msg_rich is None:
-                if show["thumb"] and not (video_path and mode in ["V", "B"]):
-                    try:
-                        thumb_result = _send_thumbnail(message.chat.id, thumb_url, f"📸 {title}", yt_id, title, source_url=source_url, source_name=source_name)
-                        if isinstance(thumb_result, tuple):
-                            msg_photo, thumb_path = thumb_result
-                        else:
-                            msg_photo = thumb_result
-                    except Exception as e:
-                        print(f"Invio thumbnail fallito: {e}")
+                    if show["thumb"] and not (video_path and mode in ["V", "B"]):
+                        try:
+                            thumb_result = _send_thumbnail(message.chat.id, thumb_url, f"📸 {title}", yt_id, title, source_url=source_url, source_name=source_name)
+                            if isinstance(thumb_result, tuple):
+                                msg_photo, thumb_path = thumb_result
+                            else:
+                                msg_photo = thumb_result
+                        except Exception as e:
+                            print(f"Invio thumbnail fallito: {e}")
 
-                if video_path and mode in ["V", "B"]:
-                    try:
-                        msg_video = _send_video_or_document(
-                            message.chat.id, video_path, video_label,
-                            title=title,
-                            thumb_path=small_thumb,
-                            duration=duration,
-                            width=meta.get("width") or None,
-                            height=meta.get("height") or None,
-                            source_url=source_url,
-                            source_name=source_name,
-                        )
-                    except Exception as e:
-                        vsz = os.path.getsize(video_path) if os.path.exists(video_path) else -1
-                        print(f"Invio video fallito (size={vsz}): {e}")
+                    if video_path and mode in ["V", "B"]:
+                        try:
+                            msg_video = _send_video_or_document(
+                                message.chat.id, video_path, video_label,
+                                title=title,
+                                thumb_path=small_thumb,
+                                duration=duration,
+                                width=meta.get("width") or None,
+                                height=meta.get("height") or None,
+                                source_url=source_url,
+                                source_name=source_name,
+                            )
+                        except Exception as e:
+                            vsz = os.path.getsize(video_path) if os.path.exists(video_path) else -1
+                            print(f"Invio video fallito (size={vsz}): {e}")
 
-                if audio_path and mode in ["A", "B"]:
-                    try:
-                        msg_audio = _send_audio(
-                            message.chat.id, audio_path, audio_label, title,
-                            thumb_path=small_thumb,
-                            duration=duration,
-                            performer=performer,
-                            source_url=source_url,
-                            source_name=source_name,
-                        )
-                    except Exception as e:
-                        asz = os.path.getsize(audio_path) if os.path.exists(audio_path) else -1
-                        print(f"Invio audio fallito (size={asz}): {e}")
+                    if audio_path and mode in ["A", "B"]:
+                        try:
+                            msg_audio = _send_audio(
+                                message.chat.id, audio_path, audio_label, title,
+                                thumb_path=small_thumb,
+                                duration=duration,
+                                performer=performer,
+                                source_url=source_url,
+                                source_name=source_name,
+                            )
+                        except Exception as e:
+                            asz = os.path.getsize(audio_path) if os.path.exists(audio_path) else -1
+                            print(f"Invio audio fallito (size={asz}): {e}")
 
             if msg_rich:
                 ids = _rich_file_ids(msg_rich)
@@ -4083,10 +4115,10 @@ def main() -> None:
     print(f"Max upload bytes (effective): {EFFECTIVE_MAX_UPLOAD_BYTES}")
     global coordinator
     if WORKER_TOKEN:
-        coordinator = remote.Coordinator(WORKER_TOKEN, DOWNLOAD_DIR, COOKIES_FILE, bot_token=BOT_TOKEN)
+        coordinator = remote.Coordinator(WORKER_TOKEN, COOKIES_FILE, bot_token=BOT_TOKEN)
         coordinator.serve(WORKER_PORT)
         print(f"Aiutanti: in ascolto sulla porta {WORKER_PORT}")
-    # Only LOCAL_DOWNLOADS of these download on the Pi: the others wait for a helper or a free local slot.
+    # Only LOCAL_DOWNLOADS of these download on the Pi: the others hand their link to a helper or wait.
     for _ in range(DOWNLOAD_THREADS):
         threading.Thread(target=queue_worker, daemon=True).start()
     _migrate_publish_targets()

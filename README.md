@@ -132,12 +132,13 @@ può bloccarlo): servono per i reel che senza login danno "Instagram sent an emp
 
 ## Aiutanti: altri dispositivi che scaricano per il Pi
 
-Con `WORKER_TOKEN` nel `.env` del Pi il bot apre la porta 8766 sulla rete di casa: un PC (o altro
-dispositivo) con `worker.py` prende i download dalla coda, scarica e converte (ffmpeg, mp3) con la sua CPU e
-RAM e li invia lui su Telegram con il token del bot; il Pi scrive solo il messaggio (didascalia, sponsor,
-impostazioni della chat) e ne tiene i file_id in cache. Dai server ufficiali un bot carica al massimo 50 MB:
-i file più grandi l'aiutante li passa al Pi, che li invia dal suo Local Bot API Server. Il Pi ne fa 2 alla
-volta da solo, più uno per ogni aiutante libero; se un aiutante si spegne a metà, il Pi rifà il download.
+Con `WORKER_TOKEN` nel `.env` del Pi il bot apre la porta 8766 sulla rete di casa e affida i link agli
+aiutanti (`worker.py` su PC, tablet...): il Pi prepara solo il messaggio (didascalia, copertina, sponsor),
+l'aiutante scarica, converte e lo invia lui su Telegram con il token del bot. Ogni 15 s l'aiutante dice
+al Pi a che punto è; se tace per 60 s, o resta fermo sullo stesso punto per 10 minuti, il Pi lo ferma e
+rifà il link da sé. Dai server ufficiali un bot carica al massimo 50 MB: per i file più grandi l'aiutante
+deve avere un suo Local Bot API Server (`WORKER_BOT_API`), altrimenti il Pi riprende il link.
+Il Pi ne fa 2 alla volta da solo, più uno per ogni aiutante libero.
 
 - Su un PC con Docker: `WORKER_TOKEN=... scripts/worker.sh [http://192.168.1.21:8766] [nome]`
 - Senza Docker (es. Termux su Android, non ancora provato): Python 3.11, ffmpeg e `pip install -r requirements.txt`,
