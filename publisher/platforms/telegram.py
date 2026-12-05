@@ -81,9 +81,20 @@ def with_youtube(text: str, youtube_url: str) -> tuple[str, str]:
     return f'{text}\n\n▶️ <a href="{youtube_url}">Guarda il video completo su YouTube</a>', youtube_url
 
 
-def _buttons(youtube_url: str) -> str:
+def _buttons(youtube_url: str, nostr_url: str = "") -> str:
     rows = [[{"text": "▶️ Guarda su YouTube", "url": youtube_url}]] if youtube_url else []
+    rows += [[{"text": "🟣 Guarda su Nostr", "url": nostr_url}]] if nostr_url else []
     return json.dumps({"inline_keyboard": rows + [[{"text": "📲 Seguimi sul canale", "url": CHANNEL_URL}]]})
+
+
+def set_buttons(message_url: str, youtube_url: str, nostr_url: str) -> None:
+    """Rewrites the buttons of a post already on the channel (sent by this bot)."""
+    r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/editMessageReplyMarkup", timeout=60, data={
+        "chat_id": config.TELEGRAM_CHANNEL, "message_id": int(message_url.rstrip("/").rsplit("/", 1)[1]),
+        "reply_markup": _buttons(youtube_url, nostr_url)})
+    body = r.json()
+    if not body.get("ok") and "not modified" not in (body.get("description") or ""):
+        raise RuntimeError(f"Telegram: {body.get('description') or r.text[:300]}")
 
 
 def rich_html(title: str, body: str, credits: str, video_id: str = "v") -> str:
@@ -99,7 +110,8 @@ def rich_html(title: str, body: str, credits: str, video_id: str = "v") -> str:
     return "\n".join(out)
 
 
-def post(video: Video, title: str, body: str, credits: str = "", youtube_url: str = "", cover: str | None = None) -> str:
+def post(video: Video, title: str, body: str, credits: str = "", youtube_url: str = "", cover: str | None = None,
+         nostr_url: str = "") -> str:
     """A rich message, so the credits can sit in a dropdown; `cover` avoids the black first frame as preview."""
     body, button_url = with_youtube(body, youtube_url)
     media = {"type": "video", "media": "attach://video", "width": video.width, "height": video.height,
@@ -115,7 +127,7 @@ def post(video: Video, title: str, body: str, credits: str = "", youtube_url: st
     rich = {"html": rich_html(title, linkify(body), credits), "media": [{"id": "v", "media": media}]}
     try:
         r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendRichMessage", timeout=600, data={
-            "chat_id": config.TELEGRAM_CHANNEL, "rich_message": json.dumps(rich), "reply_markup": _buttons(button_url),
+            "chat_id": config.TELEGRAM_CHANNEL, "rich_message": json.dumps(rich), "reply_markup": _buttons(button_url, nostr_url),
         }, files=files)
     finally:
         for f in files.values():

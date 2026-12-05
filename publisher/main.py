@@ -194,6 +194,58 @@ def _instagram_text(post: dict) -> str:
     return instagram.caption(_short_title(post) or (post.get("youtube") or {}).get("title", ""), [])
 
 
+def _telegram_texts(post: dict, done: dict) -> tuple[str, str, str, str]:
+    p = post.get("telegram") or {}
+    shorts = post.get("shorts") or {}
+    title, body, credits = telegram.parts(shorts.get("title", ""), shorts.get("description", ""))
+    if p.get("text"):
+        title, body = telegram.split_text(p["text"])
+    if not credits:
+        credits = telegram.parts("", (post.get("youtube") or {}).get("description", ""))[2]
+    return title, body, credits, (done.get("youtube") or done.get("shorts") or {}).get("url", "")
+
+
+def _youtube_id(url: str) -> str:
+    return re.split(r"[/=]", url.split("?si=")[0].rstrip("/"))[-1] if url else ""
+
+
+def _nostr_url(done: dict, youtube_url: str) -> str:
+    """The folder's own Nostr note, else the one of the published video the YouTube button points to.
+    Stories (nostr_storia) expire, so they are never linked."""
+    own = (done.get("nostr") or {}).get("url", "")
+    if own or not youtube_url:
+        return own.split()[0] if own else ""
+    for root in (config.WATCH_DIR, config.DONE_DIR):
+        for entry in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            other = post_file.read_state(os.path.join(root, entry)).get("piattaforme") or {}
+            if _youtube_id((other.get("youtube") or {}).get("url", "")) == _youtube_id(youtube_url):
+                url = (other.get("nostr") or {}).get("url", "")
+                if url:
+                    return url.split()[0]
+    return ""
+
+
+def refresh_telegram_buttons(only: str = "", apply: bool = True) -> list[tuple[str, str, str]]:
+    """Adds the Nostr button to the channel posts whose video reached Nostr after them (`only`: just that note).
+    Returns (folder, Telegram post, Nostr link) for each post it touched."""
+    touched = []
+    for root in (config.WATCH_DIR, config.DONE_DIR):
+        for entry in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            folder = os.path.join(root, entry)
+            post, done = post_file.read_post(folder), post_file.read_state(folder).get("piattaforme") or {}
+            message = (done.get("telegram") or {}).get("url", "")
+            if not post or not message:
+                continue
+            _, body, _, youtube_url = _telegram_texts(post, done)
+            button_url = telegram.with_youtube(body, youtube_url)[1]
+            nostr_url = _nostr_url(done, button_url)
+            if nostr_url and (not only or nostr_url == only):
+                if apply:
+                    telegram.set_buttons(message, button_url, nostr_url)
+                touched.append((entry, message, nostr_url))
+    return touched
+
+
 def _publish_one(platform: str, folder: str, post: dict, language: str, done: dict,
                  horizontal: Video | None, vertical: Video | None) -> tuple[str, list[str]]:
     if not AVAILABLE[platform]():
@@ -238,17 +290,11 @@ def _publish_one(platform: str, folder: str, post: dict, language: str, done: di
             raise RuntimeError("nessun video verticale nella cartella")
         return instagram.post_story(vertical, lambda v, limit: _instagram_upload(v, work, limit)), []
     if platform == "telegram":
-        p = post.get("telegram") or {}
-        shorts = post.get("shorts") or {}
-        title, body, credits = telegram.parts(shorts.get("title", ""), shorts.get("description", ""))
-        if p.get("text"):
-            title, body = telegram.split_text(p["text"])
-        if not credits:
-            credits = telegram.parts("", (post.get("youtube") or {}).get("description", ""))[2]
-        youtube_url = (done.get("youtube") or done.get("shorts") or {}).get("url", "")
+        title, body, credits, youtube_url = _telegram_texts(post, done)
         video = vertical or horizontal
         cover = _thumbnail_image(folder) or media.thumbnail(video, os.path.join(work, "cover.jpg"))
-        return telegram.post(video, title, body, credits, youtube_url, cover), []
+        nostr_url = _nostr_url(done, telegram.with_youtube(body, youtube_url)[1])
+        return telegram.post(video, title, body, credits, youtube_url, cover, nostr_url), []
     if platform == "storia":
         p = post.get("storia") or {}
         caption = p.get("text") or _short_title(post)
@@ -270,6 +316,12 @@ def publish(folder: str, post: dict, state: dict, paths: list[str]) -> None:
         try:
             url, warnings = _publish_one(platform, folder, post, state.get("lingua", "it"), done, horizontal, vertical)
             done[platform] = {"url": url, "quando": time.strftime("%Y-%m-%d %H:%M")}
+            if platform == "nostr":
+                post_file.write_state(folder, state)
+                try:
+                    refresh_telegram_buttons(url.split()[0])
+                except Exception as e:
+                    done[platform]["avvisi"] = [f"bottone Nostr sui post Telegram: {e}"]
             if warnings:
                 done[platform]["avvisi"] = warnings
         except Exception as e:
