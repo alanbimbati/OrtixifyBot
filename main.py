@@ -3074,11 +3074,16 @@ def _send_tweet(message: types.Message, url: str) -> bool:
     return True
 
 
+SLIDESHOW_MAX = 10
+
+
 def _post_html(text: str, kinds: list[str]) -> str:
     tags = [f'<img src="tg://photo?id=m{i}">' if kind == "photo" else f'<video src="tg://video?id=m{i}"></video>'
             for i, kind in enumerate(kinds)]
-    # Several pictures swipe one after the other, as the carousel does on the app.
-    gallery = f"<tg-slideshow>{''.join(tags)}</tg-slideshow>" if len(tags) > 1 else "".join(tags)
+    # Several pictures swipe one after the other, as the carousel does on the app; Telegram's app shows
+    # no picture at all in a slideshow of more than 10, so a longer carousel becomes several.
+    groups = [tags[i:i + SLIDESHOW_MAX] for i in range(0, len(tags), SLIDESHOW_MAX)]
+    gallery = "".join(f"<tg-slideshow>{''.join(g)}</tg-slideshow>" if len(g) > 1 else g[0] for g in groups)
     return gallery + "".join(f"<p>{p.strip().replace(chr(10), '<br>')}</p>" for p in text.split("\n\n") if p.strip())
 
 

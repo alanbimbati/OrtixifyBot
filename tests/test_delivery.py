@@ -133,6 +133,14 @@ def test_post_with_several_pictures_is_one_swipeable_rich_message(monkeypatch):
     assert sorted(files) == ["m0", "m1"]
 
 
+def test_long_carousel_is_split_into_slideshows_of_ten_in_one_message():
+    html = main._post_html("testo", ["photo"] * 23)
+    shows = html.split("<tg-slideshow>")[1:]
+    assert [s.count("<img") for s in shows] == [10, 10, 3]
+    assert html.count("tg://photo?id=m22") == 1 and html.endswith("<p>testo</p>")
+    assert main._post_html("", ["photo"] * 11).endswith('</tg-slideshow><img src="tg://photo?id=m10">')
+
+
 def test_single_picture_post_has_no_slideshow(monkeypatch):
     sent = []
     monkeypatch.setattr(main, "_tg_post", lambda method, data, files=None, **k: sent.append(data) or {"message_id": 1})
