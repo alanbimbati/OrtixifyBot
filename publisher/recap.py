@@ -11,10 +11,11 @@ import requests
 from . import config, post_file
 
 HEADER = "📌 Riepilogo della settimana"
+HASHTAG = "#RiepilogoSettimanale"
 STATE = os.path.join(os.path.dirname(config.WORK_DIR), "recap_last_week.txt")
-# Same cover every week (source: design/riepilogo.py, DesignCraft).
 # Readers are already in the channel: the button points to Nostr instead.
 NOSTR_PROFILE = "https://njump.me/alan@alanbimbati.dev"
+# Same cover every week (source: design/riepilogo.py, DesignCraft).
 COVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "riepilogo.jpg")
 MONTHS = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
 KIND = {"video": "📹 Video", "photo": "🖼 Foto", "document": "📎 File", "poll": "📊 Sondaggio", "voice": "🎙 Audio"}
@@ -134,6 +135,7 @@ def message(posts: list[tuple[int, datetime, str]], start: datetime, end: dateti
         out.append(f"<ul>{''.join(items)}</ul>")
     if others:
         out += ["<p><b>Altri post</b></p>" if items else "", f"<ul>{''.join(f'<li>{o}</li>' for o in others)}</ul>"]
+    out.append(f"<p>{HASHTAG}</p>")
     return "\n".join(x for x in out if x)
 
 
