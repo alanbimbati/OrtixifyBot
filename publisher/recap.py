@@ -9,11 +9,12 @@ from zoneinfo import ZoneInfo
 import requests
 
 from . import config, post_file
-from .platforms.telegram import CHANNEL_URL
 
 HEADER = "📌 Riepilogo della settimana"
 STATE = os.path.join(os.path.dirname(config.WORK_DIR), "recap_last_week.txt")
 # Same cover every week (source: design/riepilogo.py, DesignCraft).
+# Readers are already in the channel: the button points to Nostr instead.
+NOSTR_PROFILE = "https://njump.me/alan@alanbimbati.dev"
 COVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "riepilogo.jpg")
 MONTHS = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
 KIND = {"video": "📹 Video", "photo": "🖼 Foto", "document": "📎 File", "poll": "📊 Sondaggio", "voice": "🎙 Audio"}
@@ -171,7 +172,7 @@ def _send(text: str, with_cover: bool, chat: str = "") -> dict:
             files = {"cover": ("riepilogo.jpg", f.read(), "image/jpeg")}
     r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendRichMessage", timeout=120, files=files, data={
         "chat_id": chat or config.TELEGRAM_CHANNEL, "rich_message": json.dumps(rich),
-        "reply_markup": json.dumps({"inline_keyboard": [[{"text": "📲 Seguimi sul canale", "url": CHANNEL_URL}]]}),
+        "reply_markup": json.dumps({"inline_keyboard": [[{"text": "🟣 Seguimi su Nostr", "url": NOSTR_PROFILE}]]}),
     })
     try:
         return r.json()
