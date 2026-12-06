@@ -2,7 +2,7 @@
 import json
 import os
 
-AVATAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar.png")
+PHOTO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alan_blog.jpg")
 W, H = 1280, 720
 steps = []
 
@@ -70,14 +70,14 @@ grad(g, [(0, "#7ED957", 26), (50, "#3FA535", 8), (100, "#110C09", 0)], kind="rad
 g2 = rect(-300, 380, 700, 700, fill="yel", ellipse=True)
 grad(g2, [(0, "#FCCA02", 14), (100, "#110C09", 0)], kind="radial")
 
-# avatar card, slightly tilted
-rect(812, 128, 404, 464, fill="ink2", radius=30, stroke="line", sw=2)
-image(830, 146, 368, 428, AVATAR, radius=22)
-fade = rect(830, 420, 368, 154, fill="ink", radius=22)
-grad(fade, [(0, "#110C09", 0), (100, "#110C09", 88)], angle=-90)
-rect(852, 520, 236, 38, fill="ink", radius=19, stroke="line")
-rect(868, 534, 10, 10, fill="green", ellipse=True)
-text(888, 528, 200, 24, "@AlanBimbatiBlog", "Fira Sans", "SemiBold", 17, "paper")
+# photo card: Alan at the blog desk
+rect(756, 150, 484, 420, fill="ink2", radius=30, stroke="line", sw=2)
+image(772, 166, 452, 388, PHOTO, radius=22)
+fade = rect(772, 434, 452, 120, fill="ink", radius=22)
+grad(fade, [(0, "#110C09", 0), (100, "#110C09", 80)], angle=-90)
+rect(792, 500, 236, 38, fill="ink", radius=19, stroke="line")
+rect(808, 514, 10, 10, fill="green", ellipse=True)
+text(828, 508, 200, 24, "@AlanBimbatiBlog", "Fira Sans", "SemiBold", 17, "paper")
 
 # headline
 rect(72, 92, 9, 9, fill="green", ellipse=True)
