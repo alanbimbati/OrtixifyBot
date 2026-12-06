@@ -135,13 +135,13 @@ def message(posts: list[tuple[int, datetime, str]], start: datetime, end: dateti
 
 
 def maybe_post(now: datetime | None = None) -> str:
-    """Sunday from 19:00 (Italian time), once a week; returns the post link or ''."""
+    """Sunday from 12:00 (Italian time), once a week; returns the post link or ''."""
     if not (config.BOT_TOKEN and config.TELEGRAM_CHANNEL):
         return ""
     tz = ZoneInfo(config.TIMEZONE)
     now = now or datetime.now(tz)
     week = now.strftime("%G-W%V")
-    if now.weekday() != 6 or now.hour < 19 or (os.path.exists(STATE) and open(STATE).read().strip() == week):
+    if now.weekday() != 6 or now.hour < 12 or (os.path.exists(STATE) and open(STATE).read().strip() == week):
         return ""
     start = (now - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
     posts = posts_since(start)
