@@ -1,4 +1,4 @@
-"""Weekly recap on the Telegram channel, Sunday evening: each video of the week with its shorts nested under it."""
+"""Weekly recap on the Telegram channel, Sunday at noon: each video of the week with its shorts nested under it."""
 import html
 import json
 import os
@@ -13,6 +13,8 @@ from .platforms.telegram import CHANNEL_URL
 
 HEADER = "📌 Riepilogo della settimana"
 STATE = os.path.join(os.path.dirname(config.WORK_DIR), "recap_last_week.txt")
+# Same cover every week (source: design/riepilogo.py, DesignCraft).
+COVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "riepilogo.jpg")
 MONTHS = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
 KIND = {"video": "📹 Video", "photo": "🖼 Foto", "document": "📎 File", "poll": "📊 Sondaggio", "voice": "🎙 Audio"}
 
@@ -150,11 +152,28 @@ def maybe_post(now: datetime | None = None) -> str:
     if not posts:
         return ""
     longs, known = catalogue()
-    r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendRichMessage", timeout=60, data={
-        "chat_id": config.TELEGRAM_CHANNEL, "rich_message": json.dumps({"html": message(posts, start, now, longs, known)}),
+    text = message(posts, start, now, longs, known)
+    body = _send(text, with_cover=os.path.exists(COVER))
+    if not body.get("ok") and os.path.exists(COVER):
+        print(f"riepilogo settimanale: copertina rifiutata ({body.get('description')}), lo mando senza")
+        body = _send(text, with_cover=False)
+    if not body.get("ok"):
+        raise RuntimeError(f"riepilogo settimanale: {body.get('description') or body}")
+    return f"https://t.me/{_channel()}/{body['result']['message_id']}"
+
+
+def _send(text: str, with_cover: bool, chat: str = "") -> dict:
+    rich, files = {"html": text}, None
+    if with_cover:
+        rich = {"html": '<img src="tg://photo?id=cover">' + text,
+                "media": [{"id": "cover", "media": {"type": "photo", "media": "attach://cover"}}]}
+        with open(COVER, "rb") as f:
+            files = {"cover": ("riepilogo.jpg", f.read(), "image/jpeg")}
+    r = requests.post(f"{config.API_BASE_URL}/bot{config.BOT_TOKEN}/sendRichMessage", timeout=120, files=files, data={
+        "chat_id": chat or config.TELEGRAM_CHANNEL, "rich_message": json.dumps(rich),
         "reply_markup": json.dumps({"inline_keyboard": [[{"text": "📲 Seguimi sul canale", "url": CHANNEL_URL}]]}),
     })
-    body = r.json()
-    if not body.get("ok"):
-        raise RuntimeError(f"riepilogo settimanale: {body.get('description') or r.text[:300]}")
-    return f"https://t.me/{_channel()}/{body['result']['message_id']}"
+    try:
+        return r.json()
+    except ValueError:
+        return {"ok": False, "description": r.text[:300]}
