@@ -98,7 +98,13 @@ def _ydl(opts: dict) -> yt_dlp.YoutubeDL:
         opts = {**opts, "impersonate": ImpersonateTarget.from_str("chrome")}
     if "logger" not in opts:
         opts = {**opts, "logger": _YdlLogger(bool(opts.get("quiet")))}
-    return yt_dlp.YoutubeDL(opts)
+    ydl = yt_dlp.YoutubeDL(opts)
+    # Logged in, LinkedIn serves a page without the <video> tag yt-dlp reads: its videos only come anonymously.
+    # Nothing else uses those cookies, so they may also drop out of the file when yt-dlp writes the jar back.
+    jar = ydl.cookiejar
+    for c in [c for c in jar if c.domain.lstrip(".").endswith("linkedin.com")]:
+        jar.clear(c.domain, c.path, c.name)
+    return ydl
 
 
 # Two workers can get the same video (subscribers of the same channel, a link sent twice):

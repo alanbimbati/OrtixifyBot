@@ -63,3 +63,16 @@ def test_clear_error_when_no_service_has_the_video():
     ie._request_webpage = lambda *a, **k: False
     with pytest.raises(yt_dlp.utils.ExtractorError, match="servizi alternativi"):
         tiktok_fallback._from_fxtiktok(ie, "https://tnktok.com/@i/video/42", "42")
+
+
+def test_linkedin_cookies_are_not_sent(monkeypatch, tmp_path):
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text("# Netscape HTTP Cookie File\n"
+                       ".linkedin.com\tTRUE\t/\tTRUE\t2147483647\tli_at\tx\n"
+                       ".www.linkedin.com\tTRUE\t/\tTRUE\t2147483647\tJSESSIONID\ty\n"
+                       ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tz\n")
+    monkeypatch.setattr(main, "COOKIES_FILE", str(cookies))
+    with main._ydl({"quiet": True}) as ydl:
+        assert not ydl.cookiejar.get_cookie_header("https://www.linkedin.com/posts/x-ugcPost-1-a")
+        assert not ydl.cookiejar.get_cookie_header("https://linkedin.com/feed/update/1")
+        assert ydl.cookiejar.get_cookie_header("https://www.youtube.com/watch?v=x") == "SID=z"
